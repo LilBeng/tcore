@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import time
 from collections import defaultdict
 from concurrent.futures.thread import ThreadPoolExecutor
 from datetime import datetime, timezone, timedelta
@@ -55,7 +56,7 @@ class TradingEngine(object):
                 pool_maxsize=self._config.pool_maxsize,
                 max_retries=self._config.max_retries,
                 backoff_factor=self._config.backoff_factor,
-                testnet=self._config.test_net
+                testnet=False
             )
         )
 
@@ -67,6 +68,14 @@ class TradingEngine(object):
         self._market_data_task: Optional[asyncio.Task] = None
         self._strategy_executor_task: Optional[asyncio.Task] = None
         self._instruments_updater_task: Optional[asyncio.Task] = None
+
+        # WebSocket watchdog
+        self._connection_monitor_task: Optional[asyncio.Task] = None
+        self._connection_lock = asyncio.Lock()
+
+        # Время обнаружения разрыва и следующей попытки восстановления
+        self._ws_down_since: dict[WebSocket, float] = {}
+        self._ws_retry_after: dict[WebSocket, float] = {}
 
         # Executor
         self._strategy_executor: Optional[ThreadPoolExecutor] = None
@@ -100,7 +109,7 @@ class TradingEngine(object):
         except RuntimeError:
             pass
 
-    def _open_trade(self, strategy: BaseStrategy, symbol: str) -> None:
+    def _open_trade(self, symbol: str) -> None:
         if coin := self._coins.get(symbol):
             coin.is_trade = True
 
@@ -278,8 +287,11 @@ class TradingEngine(object):
                             data=strategy.get_data(snapshot)
                         )
 
-                        if event == EventCode.TRADE:
-                            self._open_trade(strategy, snapshot.symbol)
+                    if event == EventCode.ENTRY:
+                        self._open_trade(snapshot.symbol)
+
+                    if event == EventCode.CLOSE:
+                        self._close_trade(snapshot.symbol)
 
             except Exception as exception:
                 logger.exception(f"Strategy execution error: {exception}")
@@ -337,7 +349,7 @@ class TradingEngine(object):
         actual_symbols = set([instrument.symbol for instrument in instruments])
         for symbol in set(self._coins.keys()):
             if symbol not in actual_symbols:
-                self.unsubscribe_symbol(symbol)
+                await self.unsubscribe_symbol(symbol)
 
                 self._coins.pop(symbol, None)
                 self._states.pop(symbol, None)
@@ -352,7 +364,7 @@ class TradingEngine(object):
                 if tickers:
                     self._coins[instrument.symbol] = Coin(instrument, *tickers)
 
-                    self.subscribe_symbol(instrument.symbol)
+                    await self.subscribe_symbol(instrument.symbol)
 
                     logger.info(f"New instrument added: {instrument.symbol}")
                 else:
@@ -365,7 +377,6 @@ class TradingEngine(object):
                     if coin.is_actual:
                         coin.clear()
                     else:
-                        await self._update_coin_history(instrument.symbol)
                         await self._market_service.writer.flush(instrument.symbol)
 
                         klines, open_interests, funding_rates, cvds = await asyncio.gather(
@@ -396,46 +407,118 @@ class TradingEngine(object):
 
         logger.info("All instruments updated")
 
-    async def _update_coin_history(self, symbol: str) -> None:
-        coin = self._coins.get(symbol)
+    async def _monitor_connections(self) -> None:
+        logger.info("WebSocket watchdog started")
 
-        if self._config.interval.oi_interval:
-            klines, open_interests = await asyncio.gather(
-                *[
-                    self._history_data_loader.load_klines(
-                        symbol,
-                        self._config.interval.kline_interval,
-                        self._config.klines_history_limit
-                    ),
-                    self._history_data_loader.load_open_interest(
-                        symbol,
-                        self._config.interval.oi_interval,
-                        self._config.oi_history_limit
-                    )
-                ]
-            )
+        while self._running:
+            try:
+                async with self._connection_lock:
+                    now = time.monotonic()
 
-            coin.extend_klines(klines)
-            coin.extend_open_interests(open_interests)
+                    for ws in list(self._ws_connections):
+                        try:
+                            connected = ws.is_connected()
+                        except Exception as exception:
+                            logger.exception(exception)
+                            connected = False
 
-        else:
-            klines = await self._history_data_loader.load_klines(
-                symbol,
-                self._config.interval.kline_interval,
-                self._config.klines_history_limit
-            )
+                        if connected:
+                            self._ws_down_since.pop(ws, None)
+                            self._ws_retry_after.pop(ws, None)
+                            continue
 
-            coin.extend_klines(klines)
+                        down_since = self._ws_down_since.setdefault(ws, now)
+                        disconnected_for = now - down_since
+
+                        if disconnected_for < self._config.ws_reconnect_timeout:
+                            continue
+
+                        retry_after = self._ws_retry_after.get(ws, 0)
+
+                        if now < retry_after:
+                            continue
+
+                        await self._reconnect_websocket(ws)
+
+                await asyncio.sleep(self._config.ws_monitor_interval)
+
+            except asyncio.CancelledError:
+                raise
+
+            except Exception as exception:
+                logger.exception(f"WebSocket watchdog error: {exception}")
+                await asyncio.sleep(self._config.ws_monitor_interval)
+
+        logger.info("WebSocket watchdog stopped")
+
+    async def _reconnect_websocket(self, ws: WebSocket) -> None:
+        symbols = self._ws_connections.get(ws)
+
+        if not symbols or not self._running:
+            return None
+
+        symbols = set(symbols)
+
+        logger.warning(
+            "WebSocket recovery started: symbols=%d, disconnected_for=%.1fs",
+            len(symbols),
+            time.monotonic() - self._ws_down_since.get(ws, time.monotonic())
+        )
+
+        try:
+            # Закрываем старое соединение.
+            try:
+                ws.exit()
+            except Exception:  # noqa
+                logger.exception(f"Error closing dead WebSocket")
+
+            # Создаём новое соединение в отдельном потоке.
+            new_ws = await asyncio.to_thread(self._create_connection, sorted(symbols))
+
+            # Пока создавался сокет, движок могли остановить.
+            if not self._running or ws not in self._ws_connections:
+                new_ws.exit()
+                return None
+
+            # Заменяем старое соединение новым.
+            self._ws_connections.pop(ws)
+            self._ws_connections[new_ws] = symbols
+
+            self._ws_down_since.pop(ws, None)
+            self._ws_retry_after.pop(ws, None)
+
+            logger.info("WebSocket successfully restored: symbols=%d", len(symbols))
+
+        except Exception: # noqa
+            self._ws_retry_after[ws] = (time.monotonic() + self._config.ws_retry_delay)
+
+            logger.error("WebSocket recovery failed: symbols=%s", sorted(symbols))
 
     def _create_connection(self, symbols: list[str]) -> WebSocket:
         ws = WebSocket(
-            testnet=self._config.test_net,
-            channel_type=self._config.category.value
+            testnet=False,
+            channel_type=self._config.category.value,
+            restart_on_error=True,
+            retries=10
         )
 
-        ws.subscribe(f"kline.{self._config.interval.value}.{{symbol}}", self.handle_kline, symbols)
-        ws.subscribe("publicTrade.{symbol}", self.handle_trade, symbols)
-        ws.subscribe("tickers.{symbol}", self.handle_ticker, symbols)
+        ws.subscribe(
+            f"kline.{self._config.interval.value}.{{symbol}}",
+            self.handle_kline,
+            symbols
+        )
+
+        ws.subscribe(
+            "publicTrade.{symbol}",
+            self.handle_trade,
+            symbols
+        )
+
+        ws.subscribe(
+            "tickers.{symbol}",
+            self.handle_ticker,
+            symbols
+        )
 
         return ws
 
@@ -530,51 +613,61 @@ class TradingEngine(object):
     def handle_kline(self, msg: dict) -> None:
         self._enqueue(self._market_queue, EventType.KLINE, msg)
 
-    def subscribe_symbol(self, symbol: str) -> None:
-        if any(symbol in symbols for symbols in self._ws_connections.values()):
-            return None
+    async def subscribe_symbol(self, symbol: str) -> None:
+        async with self._connection_lock:
+            if not self._running:
+                return None
 
-        for ws, symbols in self._ws_connections.items():
-            if len(symbols) >= self._config.max_subscribe_size:
-                continue
+            if any(symbol in symbols for symbols in self._ws_connections.values()):
+                return None
 
-            ws.subscribe("tickers.{symbol}", self.handle_ticker, [symbol])
-            ws.subscribe("publicTrade.{symbol}", self.handle_trade, [symbol])
-            ws.subscribe(f"kline.{self._config.interval.value}.{{symbol}}", self.handle_kline, [symbol])
+            for ws, symbols in self._ws_connections.items():
+                if len(symbols) >= self._config.max_subscribe_size:
+                    continue
 
-            symbols.add(symbol)
+                ws.subscribe("tickers.{symbol}", self.handle_ticker, [symbol])
+                ws.subscribe("publicTrade.{symbol}", self.handle_trade, [symbol])
+                ws.subscribe(f"kline.{self._config.interval.value}.{{symbol}}", self.handle_kline, [symbol])
 
-            logger.info(f"Symbol added: {symbol}, socket_symbols={len(symbols)}")
+                symbols.add(symbol)
 
-            return None
+                logger.info("Symbol added: %s, socket_symbols=%d", symbol, len(symbols))
+                return None
 
-        # Все существующие сокеты заполнены.
-        ws = self._create_connection([symbol])
-        self._ws_connections[ws] = {symbol}
+            ws = await asyncio.to_thread(self._create_connection, [symbol])
 
-        logger.info(f"New WebSocket created for {symbol}")
+            if not self._running:
+                ws.exit()
+                return None
 
-    def unsubscribe_symbol(self, symbol: str) -> None:
-        ws = next((ws for ws, symbols in self._ws_connections.items() if symbol in symbols), None)
-        if ws is None:
-            return None
+            self._ws_connections[ws] = {symbol}
 
-        symbols = self._ws_connections.get(ws)
+            logger.info("New WebSocket created for %s", symbol)
 
-        ws.unsubscribe(f"tickers.{symbol}")
-        ws.unsubscribe(f"publicTrade.{symbol}")
-        ws.unsubscribe(f"kline.{self._config.interval.value}.{symbol}")
+    async def unsubscribe_symbol(self, symbol: str) -> None:
+        async with self._connection_lock:
+            ws = next((ws for ws, symbols in self._ws_connections.items() if symbol in symbols), None)
+            if ws is None:
+                return None
 
-        symbols.remove(symbol)
+            symbols = self._ws_connections[ws]
 
-        logger.info(f"Symbol removed: {symbol}, socket_symbols={len(symbols)}")
+            ws.unsubscribe(f"tickers.{symbol}")
+            ws.unsubscribe(f"publicTrade.{symbol}")
+            ws.unsubscribe(f"kline.{self._config.interval.value}.{symbol}")
 
-        if not symbols:
-            ws.exit()
+            symbols.remove(symbol)
 
-            self._ws_connections.pop(ws, None)
+            logger.info("Symbol removed: %s, socket_symbols=%d", symbol, len(symbols))
 
-            logger.info("Empty WebSocket closed")
+            if not symbols:
+                ws.exit()
+
+                self._ws_connections.pop(ws, None)
+                self._ws_down_since.pop(ws, None)
+                self._ws_retry_after.pop(ws, None)
+
+                logger.info("Empty WebSocket closed")
 
     async def start(self, symbols: Optional[list] = None) -> None:
         if self._running:
@@ -622,21 +715,21 @@ class TradingEngine(object):
             thread_name_prefix="strategy-executor"
         )
 
-        actual_symbols = set([coin.instrument.symbol for coin in self._coins.values() if coin.is_actual])
         for start in range(0, len(symbols_to_subscribe), self._config.max_subscribe_size):
             chunk = symbols_to_subscribe[start:start + self._config.max_subscribe_size]
 
-            logger.info(f"Downloads coins history data #{len(self._ws_connections) + 1}...")
-
-            await asyncio.gather(*[self._update_coin_history(symbol) for symbol in chunk if symbol in actual_symbols])
-
-            ws = self._create_connection(chunk)
+            ws = await asyncio.to_thread(self._create_connection, chunk)
 
             self._ws_connections[ws] = set(chunk)
 
             logger.info(f"WebSocket #{len(self._ws_connections)}: {len(chunk)} symbols")
 
         logger.info(f"Market stream started: {len(self._ws_connections)} WebSockets")
+
+        self._connection_monitor_task = asyncio.create_task(
+            self._monitor_connections(),
+            name="websocket-watchdog"
+        )
 
     async def stop(self) -> None:
         if not self._running:
@@ -645,6 +738,22 @@ class TradingEngine(object):
         logger.info("Stopping market data stream...")
 
         self._running = False
+
+        # Останавливаем обновление инструментов.
+        if self._instruments_updater_task:
+            self._instruments_updater_task.cancel()
+
+            try:
+                await self._instruments_updater_task
+            except asyncio.CancelledError:
+                pass
+
+            self._instruments_updater_task = None
+
+        # Останавливаем watchdog.
+        if self._connection_monitor_task:
+            await self._connection_monitor_task
+            self._connection_monitor_task = None
 
         for ws in self._ws_connections:
             try:
@@ -671,16 +780,6 @@ class TradingEngine(object):
         if self._strategy_executor:
             self._strategy_executor.shutdown(wait=True)
             self._strategy_executor = None
-
-        if self._instruments_updater_task:
-            self._instruments_updater_task.cancel()
-
-            try:
-                await self._instruments_updater_task
-            except asyncio.CancelledError:
-                pass
-
-            self._instruments_updater_task = None
 
         self._states.clear()
 

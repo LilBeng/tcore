@@ -18,18 +18,20 @@ class EngineConfig(object):
     flush_interval: int = 120
 
     # Bybit
-    test_net: bool = False
     category: Category = Category.LINEAR
     interval: MarketInterval = MarketInterval.M5
     max_subscribe_size: int = 50
-    oi_history_limit: int = 400
-    klines_history_limit: int = 1000
 
     # HTTP
     pool_connections: int = 100
     pool_maxsize: int = 100
     backoff_factor: float = 0.1
     max_retries: int = 3
+
+    # Reconnect
+    ws_monitor_interval = 2
+    ws_reconnect_timeout = 30
+    ws_retry_delay = 5
 
     # Memory
     max_length: int = 25_000
