@@ -8,33 +8,36 @@ from tcore.models.enums import Category, MarketInterval
 @dataclass(slots=True)
 class EngineConfig(object):
     # Update
-    instruments_update_timedelta: timedelta
-    strategy_workers: int
+    instruments_update_timedelta: timedelta         # Интервал обновления списка торговых инструментов
+    strategy_workers: int                           # Количество потоков для выполнения стратегий
 
     # MarketDataDB
-    database_folder_path: str
-    max_records: int = 50_000
-    buffer_size: int = 60
-    flush_interval: int = 120
+    database_folder_path: str                       # Путь к папке с файлами базы данных
+    max_records: int = 50_000                       # Максимальное количество хранимых записей
+    buffer_size: int = 60                           # Количество записей в буфере до пакетной записи
+    flush_interval: int = 120                       # Максимальное время ожидания сброса буфера (сек.)
 
     # Bybit
-    category: Category = Category.LINEAR
-    interval: MarketInterval = MarketInterval.M5
-    max_subscribe_size: int = 50
+    category: Category = Category.LINEAR            # Категория рынка Bybit
+    interval: MarketInterval = MarketInterval.M5    # Интервал данных
+    max_subscribe_size: int = 50                    # Максимальное количество символов в одном WebSocket-подключении
 
     # HTTP
-    pool_connections: int = 100
-    pool_maxsize: int = 100
-    backoff_factor: float = 0.1
-    max_retries: int = 3
+    pool_connections: int = 100                     # Количество пулов HTTP-соединений
+    pool_maxsize: int = 100                         # Максимальное количество соединений в одном пуле
+    backoff_factor: float = 0.1                     # Коэффициент увеличения задержки между HTTP-повторами
+    max_retries: int = 3                            # Максимальное количество повторных HTTP-запросов
 
     # Reconnect
-    ws_monitor_interval = 2
-    ws_reconnect_timeout = 30
-    ws_retry_delay = 5
+    ws_monitor_interval: int = 2                    # Интервал проверки состояния WebSocket (сек.)
+    ws_reconnect_timeout: int = 30                  # Таймаут ожидания восстановления WebSocket (сек.)
+    ws_retry_delay: int = 5                         # Задержка перед повторной попыткой подключения (сек.)
 
     # Memory
-    max_length: int = 25_000
+    memory_length: int = 25_000                     # Количество элементов в истории одного инструмента
+
+    # History
+    history_length: int = 50                        # Количество исторических данных для загрузки одного инструмента
 
     def __post_init__(self) -> None:
         os.makedirs(os.path.dirname(self.database_folder_path), exist_ok=True)
@@ -48,7 +51,7 @@ class EngineConfig(object):
 
 
 @dataclass(slots=True)
-class UserDBConfig(object):
+class LocalDBConfig(object):
     path: str
 
     @property

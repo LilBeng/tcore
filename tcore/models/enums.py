@@ -47,6 +47,7 @@ class OrderSide(str, Enum):
 
 
 class MarketInterval(int, Enum):
+    M1 = 1  # 1 минута
     M5 = 5  # 5 минут
     M15 = 15  # 15 минут
     M30 = 30  # 30 минут
@@ -60,6 +61,8 @@ class MarketInterval(int, Enum):
     @property
     def kline_interval(self) -> KlineInterval:
         match self.value:
+            case self.M1:
+                return KlineInterval.M1
             case self.M5:
                 return KlineInterval.M5
             case self.M15:
@@ -80,6 +83,8 @@ class MarketInterval(int, Enum):
     @property
     def oi_interval(self) -> Optional[OIInterval]:
         match self.value:
+            case self.M1:
+                return None
             case self.M5:
                 return OIInterval.M5
             case self.M15:

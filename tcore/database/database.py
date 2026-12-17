@@ -1,4 +1,3 @@
-from sqlalchemy import event
 from sqlalchemy.ext.asyncio import AsyncEngine, async_sessionmaker, create_async_engine
 
 from tcore.database.models import Base
@@ -8,7 +7,7 @@ from tcore.database.repositories import (
     KlineRepository,
     OpenInterestRepository
 )
-from tcore.database.repositories.user import UserRepository, ExchangeAccountRepository
+from tcore.database.repositories.account import TradeAccountRepository
 
 
 class MarketDataDB(object):
@@ -31,18 +30,12 @@ class MarketDataDB(object):
         await self._engine.dispose()
 
 
-class UserDB(object):
+class TradeAccountDB(object):
     def __init__(self, url: str) -> None:
         self._engine: AsyncEngine = create_async_engine(url, connect_args={"timeout": 3})
-
-        @event.listens_for(self._engine.sync_engine, "connect")
-        def set_sqlite_pragma(connection, _) -> None:
-            connection.execute("PRAGMA foreign_keys=ON")
-
         self._session_factory = async_sessionmaker(self._engine, expire_on_commit=False)
 
-        self.users = UserRepository(self._session_factory)
-        self.exchange_accounts = ExchangeAccountRepository(self._session_factory)
+        self.accounts = TradeAccountRepository(self._session_factory)
 
     async def initialize(self) -> None:
         async with self._engine.begin() as connection:

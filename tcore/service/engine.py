@@ -68,9 +68,9 @@ class TradingEngine(object):
         self._market_data_task: Optional[asyncio.Task] = None
         self._strategy_executor_task: Optional[asyncio.Task] = None
         self._instruments_updater_task: Optional[asyncio.Task] = None
-
-        # WebSocket watchdog
         self._connection_monitor_task: Optional[asyncio.Task] = None
+
+        # Защищает структуру _ws_connections
         self._connection_lock = asyncio.Lock()
 
         # Время обнаружения разрыва и следующей попытки восстановления
@@ -328,7 +328,7 @@ class TradingEngine(object):
             ticker = tickers.get(key)
 
             if ticker:
-                coins[instrument.symbol] = Coin(instrument, ticker, max_len=self._config.max_length)
+                coins[instrument.symbol] = Coin(instrument, ticker, max_len=self._config.memory_length)
                 coins[instrument.symbol].is_actual = self._coin_validator.validate(coins[instrument.symbol])
             else:
                 logger.warning(f"No ticker (symbol={key}) to subscribe")
@@ -362,7 +362,7 @@ class TradingEngine(object):
                 # Если новый инструмент - добавляем монету
                 tickers = await self._history_data_loader.load_tickers(self._config.category, instrument.symbol)
                 if tickers:
-                    self._coins[instrument.symbol] = Coin(instrument, *tickers)
+                    self._coins[instrument.symbol] = Coin(instrument, *tickers, max_len=self._config.memory_length)
 
                     await self.subscribe_symbol(instrument.symbol)
 
@@ -382,19 +382,19 @@ class TradingEngine(object):
                         klines, open_interests, funding_rates, cvds = await asyncio.gather(
                             self._market_service.database.klines.get(
                                 instrument.symbol,
-                                self._config.max_length
+                                self._config.memory_length
                             ),
                             self._market_service.database.open_interests.get(
                                 instrument.symbol,
-                                self._config.max_length
+                                self._config.memory_length
                             ),
                             self._market_service.database.funding_rates.get(
                                 instrument.symbol,
-                                self._config.max_length
+                                self._config.memory_length
                             ),
                             self._market_service.database.cvds.get(
                                 instrument.symbol,
-                                self._config.max_length
+                                self._config.memory_length
                             )
                         )
 
@@ -407,7 +407,7 @@ class TradingEngine(object):
 
         logger.info("All instruments updated")
 
-    async def _monitor_connections(self) -> None:
+    async def _worker_monitor_connections(self) -> None:
         logger.info("WebSocket watchdog started")
 
         while self._running:
@@ -497,9 +497,7 @@ class TradingEngine(object):
     def _create_connection(self, symbols: list[str]) -> WebSocket:
         ws = WebSocket(
             testnet=False,
-            channel_type=self._config.category.value,
-            restart_on_error=True,
-            retries=10
+            channel_type=self._config.category.value
         )
 
         ws.subscribe(
@@ -603,6 +601,51 @@ class TradingEngine(object):
             state.last_kline = kline
 
             self._close_period(symbol)
+
+    async def _update_coin_history(self, symbol: str) -> None:
+        coin = self._coins.get(symbol)
+
+        if self._config.interval.oi_interval:
+            klines, open_interests, funding_rates = await asyncio.gather(
+                *[
+                    self._history_data_loader.load_klines(
+                        symbol,
+                        self._config.interval.kline_interval,
+                        self._config.history_length
+                    ),
+                    self._history_data_loader.load_open_interest(
+                        symbol,
+                        self._config.interval.oi_interval,
+                        self._config.history_length
+                    ),
+                    self._history_data_loader.load_funding_rates(
+                        symbol,
+                        self._config.history_length
+                    )
+                ]
+            )
+
+            coin.extend_klines(klines)
+            coin.extend_open_interests(open_interests)
+            coin.extend_funding_rates(funding_rates)
+        else:
+            klines, funding_rates = await asyncio.gather(
+                *[
+                    self._history_data_loader.load_klines(
+                        symbol,
+                        self._config.interval.kline_interval,
+                        self._config.history_length
+                    ),
+                    self._history_data_loader.load_funding_rates(
+                        symbol,
+                        self._config.history_length
+                    )
+
+                ]
+            )
+
+            coin.extend_klines(klines)
+            coin.extend_funding_rates(funding_rates)
 
     def handle_trade(self, msg: dict) -> None:
         self._enqueue(self._market_queue, EventType.TRADE, msg)
@@ -727,7 +770,7 @@ class TradingEngine(object):
         logger.info(f"Market stream started: {len(self._ws_connections)} WebSockets")
 
         self._connection_monitor_task = asyncio.create_task(
-            self._monitor_connections(),
+            self._worker_monitor_connections(),
             name="websocket-watchdog"
         )
 
