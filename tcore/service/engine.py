@@ -70,10 +70,16 @@ class TradingEngine(object):
         self._instruments_updater_task: Optional[asyncio.Task] = None
         self._connection_monitor_task: Optional[asyncio.Task] = None
 
-        # Защищает структуру _ws_connections
+        # Синхронизация структуры WebSocket-соединений.
         self._connection_lock = asyncio.Lock()
 
-        # Время обнаружения разрыва и следующей попытки восстановления
+        # Синхронизация операций с конкретными WebSocket.
+        self._ws_locks: dict[WebSocket, asyncio.Lock] = {}
+
+        # Не допускаем параллельное создание лишних соединений.
+        self._new_connection_lock = asyncio.Lock()
+
+        # Время обнаружения разрыва и следующей попытки восстановления.
         self._ws_down_since: dict[WebSocket, float] = {}
         self._ws_retry_after: dict[WebSocket, float] = {}
 
@@ -144,7 +150,7 @@ class TradingEngine(object):
         self._store_cvd(
             symbol,
             CVD(
-                timestamp=period_start,
+                timestamp=period_end,
                 value=state.last_cvd_value
             )
         )
@@ -413,86 +419,141 @@ class TradingEngine(object):
         while self._running:
             try:
                 async with self._connection_lock:
-                    now = time.monotonic()
+                    connections = list(self._ws_connections)
 
-                    for ws in list(self._ws_connections):
+                for ws in connections:
+
+                    async with self._connection_lock:
+                        ws_lock = self._ws_locks.get(ws)
+
+                    if ws_lock is None:
+                        continue
+
+                    async with ws_lock:
+
+                        async with self._connection_lock:
+                            if not self._running or ws not in self._ws_connections:
+                                continue
+
                         try:
-                            connected = ws.is_connected()
-                        except Exception as exception:
-                            logger.exception(exception)
+                            connected = await asyncio.to_thread(ws.is_connected)
+                        except Exception: # noqa
+                            logger.exception("WebSocket connection check failed")
                             connected = False
 
-                        if connected:
-                            self._ws_down_since.pop(ws, None)
-                            self._ws_retry_after.pop(ws, None)
-                            continue
+                        now = time.monotonic()
 
-                        down_since = self._ws_down_since.setdefault(ws, now)
-                        disconnected_for = now - down_since
+                        async with self._connection_lock:
+                            if not self._running or ws not in self._ws_connections:
+                                continue
 
-                        if disconnected_for < self._config.ws_reconnect_timeout:
-                            continue
+                            if connected:
+                                self._ws_down_since.pop(ws, None)
+                                self._ws_retry_after.pop(ws, None)
+                                continue
 
-                        retry_after = self._ws_retry_after.get(ws, 0)
+                            down_since = self._ws_down_since.setdefault(ws, now)
+                            disconnected_for = now - down_since
 
-                        if now < retry_after:
-                            continue
+                            if disconnected_for < self._config.ws_reconnect_timeout:
+                                continue
 
-                        await self._reconnect_websocket(ws)
+                            retry_after = self._ws_retry_after.get(ws, 0)
+
+                            if now < retry_after:
+                                continue
+
+                    await self._reconnect_websocket(ws)
 
                 await asyncio.sleep(self._config.ws_monitor_interval)
 
             except asyncio.CancelledError:
                 raise
 
-            except Exception as exception:
-                logger.exception(f"WebSocket watchdog error: {exception}")
+            except Exception: # noqa
+                logger.exception("WebSocket watchdog error")
                 await asyncio.sleep(self._config.ws_monitor_interval)
 
         logger.info("WebSocket watchdog stopped")
 
     async def _reconnect_websocket(self, ws: WebSocket) -> None:
-        symbols = self._ws_connections.get(ws)
 
-        if not symbols or not self._running:
+        async with self._connection_lock:
+            ws_lock = self._ws_locks.get(ws)
+
+        if ws_lock is None:
             return None
 
-        symbols = set(symbols)
+        async with ws_lock:
 
-        logger.warning(
-            "WebSocket recovery started: symbols=%d, disconnected_for=%.1fs",
-            len(symbols),
-            time.monotonic() - self._ws_down_since.get(ws, time.monotonic())
-        )
+            async with self._connection_lock:
+                current_symbols = self._ws_connections.get(ws)
 
-        try:
-            # Закрываем старое соединение.
+                if not current_symbols or not self._running:
+                    return None
+
+                symbols = set(current_symbols)
+
+                disconnected_for = time.monotonic() - self._ws_down_since.get(ws, time.monotonic())
+
+            logger.warning(
+                "WebSocket recovery started: symbols=%d, disconnected_for=%.1fs",
+                len(symbols),
+                disconnected_for
+            )
+
+            new_ws = None
+
             try:
-                ws.exit()
-            except Exception:  # noqa
-                logger.exception(f"Error closing dead WebSocket")
+                # Закрываем старое соединение.
+                try:
+                    await asyncio.to_thread(ws.exit)
+                except Exception: # noqa
+                    logger.exception("Error closing dead WebSocket")
 
-            # Создаём новое соединение в отдельном потоке.
-            new_ws = await asyncio.to_thread(self._create_connection, sorted(symbols))
+                # Создаём новое соединение.
+                new_ws = await asyncio.to_thread(self._create_connection, sorted(symbols))
 
-            # Пока создавался сокет, движок могли остановить.
-            if not self._running or ws not in self._ws_connections:
-                new_ws.exit()
-                return None
+                registered = False
 
-            # Заменяем старое соединение новым.
-            self._ws_connections.pop(ws)
-            self._ws_connections[new_ws] = symbols
+                async with self._connection_lock:
+                    current_symbols = self._ws_connections.get(ws)
 
-            self._ws_down_since.pop(ws, None)
-            self._ws_retry_after.pop(ws, None)
+                    if self._running and current_symbols is not None:
+                        self._ws_connections.pop(ws)
 
-            logger.info("WebSocket successfully restored: symbols=%d", len(symbols))
+                        self._ws_connections[new_ws] = current_symbols
 
-        except Exception: # noqa
-            self._ws_retry_after[ws] = (time.monotonic() + self._config.ws_retry_delay)
+                        # Передаём блокировку новому соединению.
+                        self._ws_locks.pop(ws, None)
+                        self._ws_locks[new_ws] = ws_lock
 
-            logger.error("WebSocket recovery failed: symbols=%s", sorted(symbols))
+                        self._ws_down_since.pop(ws, None)
+                        self._ws_retry_after.pop(ws, None)
+
+                        registered = True
+
+                if not registered:
+                    await asyncio.to_thread(new_ws.exit)
+                    return None
+
+                logger.info(
+                    "WebSocket successfully restored: symbols=%d",
+                    len(symbols)
+                )
+
+            except Exception: # noqa
+                if new_ws is not None:
+                    try:
+                        await asyncio.to_thread(new_ws.exit)
+                    except Exception: # noqa
+                        logger.exception("Error closing failed replacement WebSocket")
+
+                async with self._connection_lock:
+                    if ws in self._ws_connections:
+                        self._ws_retry_after[ws] = time.monotonic() + self._config.ws_retry_delay
+
+                logger.exception("WebSocket recovery failed: symbols=%s", sorted(symbols))
 
     def _create_connection(self, symbols: list[str]) -> WebSocket:
         ws = WebSocket(
@@ -657,60 +718,168 @@ class TradingEngine(object):
         self._enqueue(self._market_queue, EventType.KLINE, msg)
 
     async def subscribe_symbol(self, symbol: str) -> None:
-        async with self._connection_lock:
-            if not self._running:
-                return None
+        while self._running:
 
-            if any(symbol in symbols for symbols in self._ws_connections.values()):
-                return None
+            # Проверяем наличие символа и выбираем подходящий сокет.
+            async with self._connection_lock:
+                if any(symbol in symbols for symbols in self._ws_connections.values()):
+                    return None
 
-            for ws, symbols in self._ws_connections.items():
-                if len(symbols) >= self._config.max_subscribe_size:
-                    continue
+                ws = next(
+                    (
+                        ws for ws, symbols in self._ws_connections.items()
+                        if len(symbols) < self._config.max_subscribe_size
+                    ),
+                    None
+                )
 
+                ws_lock = self._ws_locks.setdefault(ws, asyncio.Lock()) if ws else None
+
+            # Нет свободного соединения — создаём новое.
+            if ws is None:
+                async with self._new_connection_lock:
+
+                    # Повторно проверяем: другой вызов мог уже создать сокет.
+                    async with self._connection_lock:
+                        if not self._running:
+                            return None
+
+                        if any(symbol in symbols for symbols in self._ws_connections.values()):
+                            return None
+
+                        ws = next(
+                            (
+                                ws for ws, symbols in self._ws_connections.items()
+                                if len(symbols) < self._config.max_subscribe_size
+                            ),
+                            None
+                        )
+
+                    # Если появилось свободное соединение, повторяем цикл.
+                    if ws is not None:
+                        continue
+
+                    new_ws = await asyncio.to_thread(
+                        self._create_connection,
+                        [symbol]
+                    )
+
+                    registered = False
+
+                    async with self._connection_lock:
+                        if self._running:
+                            if not any(
+                                    symbol in symbols
+                                    for symbols in self._ws_connections.values()
+                            ):
+                                self._ws_connections[new_ws] = {symbol}
+                                self._ws_locks[new_ws] = asyncio.Lock()
+                                registered = True
+
+                    if not registered:
+                        await asyncio.to_thread(new_ws.exit)
+                        return
+
+                    logger.info("New WebSocket created for %s", symbol)
+                    return None
+
+            # Работаем с выбранным соединением независимо от остальных.
+            async with ws_lock:
+
+                async with self._connection_lock:
+                    if not self._running:
+                        return None
+
+                    symbols = self._ws_connections.get(ws)
+
+                    # Сокет мог быть заменён во время ожидания блокировки.
+                    if symbols is None:
+                        continue
+
+                    if symbol in symbols:
+                        return
+
+                    if len(symbols) >= self._config.max_subscribe_size:
+                        continue
+
+                # Глобальная блокировка здесь уже не удерживается.
                 ws.subscribe("tickers.{symbol}", self.handle_ticker, [symbol])
                 ws.subscribe("publicTrade.{symbol}", self.handle_trade, [symbol])
-                ws.subscribe(f"kline.{self._config.interval.value}.{{symbol}}", self.handle_kline, [symbol])
+                ws.subscribe(
+                    f"kline.{self._config.interval.value}.{{symbol}}",
+                    self.handle_kline,
+                    [symbol]
+                )
 
-                symbols.add(symbol)
+                async with self._connection_lock:
+                    self._ws_connections[ws].add(symbol)
 
-                logger.info("Symbol added: %s, socket_symbols=%d", symbol, len(symbols))
+                logger.info(
+                    "Symbol added: %s, socket_symbols=%d",
+                    symbol,
+                    len(self._ws_connections[ws])
+                )
+
                 return None
-
-            ws = await asyncio.to_thread(self._create_connection, [symbol])
-
-            if not self._running:
-                ws.exit()
-                return None
-
-            self._ws_connections[ws] = {symbol}
-
-            logger.info("New WebSocket created for %s", symbol)
 
     async def unsubscribe_symbol(self, symbol: str) -> None:
-        async with self._connection_lock:
-            ws = next((ws for ws, symbols in self._ws_connections.items() if symbol in symbols), None)
-            if ws is None:
+        while True:
+
+            async with self._connection_lock:
+                ws = next(
+                    (
+                        ws for ws, symbols in self._ws_connections.items()
+                        if symbol in symbols
+                    ),
+                    None
+                )
+
+                if ws is None:
+                    return None
+
+                ws_lock = self._ws_locks.setdefault(ws, asyncio.Lock())
+
+            async with ws_lock:
+
+                async with self._connection_lock:
+                    symbols = self._ws_connections.get(ws)
+
+                    # Соединение могло быть заменено при восстановлении.
+                    if symbols is None:
+                        continue
+
+                    if symbol not in symbols:
+                        return None
+
+                # Отписываемся без глобальной блокировки.
+                ws.unsubscribe(f"tickers.{symbol}")
+                ws.unsubscribe(f"publicTrade.{symbol}")
+                ws.unsubscribe(f"kline.{self._config.interval.value}.{symbol}")
+
+                async with self._connection_lock:
+                    symbols = self._ws_connections.get(ws)
+
+                    if symbols is None:
+                        continue
+
+                    symbols.discard(symbol)
+
+                    remaining = len(symbols)
+                    empty = not symbols
+
+                    if empty:
+                        self._ws_connections.pop(ws, None)
+                        self._ws_locks.pop(ws, None)
+                        self._ws_down_since.pop(ws, None)
+                        self._ws_retry_after.pop(ws, None)
+
+                logger.info("Symbol removed: %s, socket_symbols=%d", symbol, remaining)
+
+                if empty:
+                    await asyncio.to_thread(ws.exit)
+                    logger.info("Empty WebSocket closed")
+
                 return None
-
-            symbols = self._ws_connections[ws]
-
-            ws.unsubscribe(f"tickers.{symbol}")
-            ws.unsubscribe(f"publicTrade.{symbol}")
-            ws.unsubscribe(f"kline.{self._config.interval.value}.{symbol}")
-
-            symbols.remove(symbol)
-
-            logger.info("Symbol removed: %s, socket_symbols=%d", symbol, len(symbols))
-
-            if not symbols:
-                ws.exit()
-
-                self._ws_connections.pop(ws, None)
-                self._ws_down_since.pop(ws, None)
-                self._ws_retry_after.pop(ws, None)
-
-                logger.info("Empty WebSocket closed")
 
     async def start(self, symbols: Optional[list] = None) -> None:
         if self._running:
@@ -763,7 +932,9 @@ class TradingEngine(object):
 
             ws = await asyncio.to_thread(self._create_connection, chunk)
 
-            self._ws_connections[ws] = set(chunk)
+            async with self._connection_lock:
+                self._ws_connections[ws] = set(chunk)
+                self._ws_locks[ws] = asyncio.Lock()
 
             logger.info(f"WebSocket #{len(self._ws_connections)}: {len(chunk)} symbols")
 
@@ -798,13 +969,27 @@ class TradingEngine(object):
             await self._connection_monitor_task
             self._connection_monitor_task = None
 
-        for ws in self._ws_connections:
-            try:
-                ws.exit()
-            except Exception as exception:
-                logger.exception(f"Error closing WebSocket: {exception}")
+        async with self._connection_lock:
+            connections = [
+                (ws, self._ws_locks.get(ws))
+                for ws in self._ws_connections
+            ]
 
-        self._ws_connections.clear()
+        for ws, ws_lock in connections:
+            if ws_lock is None:
+                continue
+
+            async with ws_lock:
+                try:
+                    await asyncio.to_thread(ws.exit)
+                except Exception: # noqa
+                    logger.exception("Error closing WebSocket")
+
+        async with self._connection_lock:
+            self._ws_connections.clear()
+            self._ws_locks.clear()
+            self._ws_down_since.clear()
+            self._ws_retry_after.clear()
 
         await self._market_queue.join()
 
