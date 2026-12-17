@@ -150,7 +150,7 @@ class TradingEngine(object):
         self._store_cvd(
             symbol,
             CVD(
-                timestamp=period_end,
+                timestamp=period_start,
                 value=state.last_cvd_value
             )
         )
@@ -618,7 +618,6 @@ class TradingEngine(object):
             return None
 
         timestamp = datetime.fromtimestamp(int(msg.get("ts")) / 1000, timezone.utc)
-
         ticker = Ticker.from_api(data, timestamp)
 
         state = self._states.get(symbol)
@@ -927,8 +926,12 @@ class TradingEngine(object):
             thread_name_prefix="strategy-executor"
         )
 
+        actual_symbols = set([coin.instrument.symbol for coin in self._coins.values() if coin.is_actual])
         for start in range(0, len(symbols_to_subscribe), self._config.max_subscribe_size):
             chunk = symbols_to_subscribe[start:start + self._config.max_subscribe_size]
+
+            logger.info(f"Download history data ...")
+            await asyncio.gather(*[self._update_coin_history(symbol) for symbol in chunk if symbol in actual_symbols])
 
             ws = await asyncio.to_thread(self._create_connection, chunk)
 

@@ -5,5 +5,8 @@ from decimal import Decimal
 
 @dataclass(slots=True)
 class CVD:
-    timestamp: datetime  # Close timestamp
+    timestamp: datetime  # Open timestamp
+    open: Decimal
+    close: Decimal
+
     value: Decimal
