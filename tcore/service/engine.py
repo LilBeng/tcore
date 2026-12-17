@@ -593,6 +593,8 @@ class TradingEngine(object):
             return None
 
         for trade in data:
+            timestamp = datetime.fromtimestamp(int(trade.get("T")) / 1000, timezone.utc)
+
             state = self._states.get(symbol)
             if not state:
                 state = self._create_state(symbol)
