@@ -52,10 +52,16 @@ class DataAggregator(object):
         result = []
 
         for timestamp, items in cls._group(data, interval).items():
+            items = list(items)
+
+            if not items:
+                continue
+
             result.append(
                 CVD(
                     timestamp=timestamp,
-                    value=items[-1].value
+                    open=items[0].open,
+                    close=items[-1].close,
                 )
             )
 

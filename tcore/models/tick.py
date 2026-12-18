@@ -5,7 +5,7 @@ from decimal import Decimal
 
 @dataclass(slots=True)
 class Ticker:
-    timestamp: datetime
+    timestamp: datetime  # Current time
     symbol: str
 
     last_price: Decimal

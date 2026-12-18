@@ -37,7 +37,7 @@ class EngineConfig(object):
     memory_length: int = 25_000                     # Количество элементов в истории одного инструмента
 
     # History
-    history_length: int = 50                        # Количество исторических данных для загрузки одного инструмента
+    history_length: int = 50                      # Количество исторических данных для загрузки одного инструмента
 
     def __post_init__(self) -> None:
         os.makedirs(os.path.dirname(self.database_folder_path), exist_ok=True)

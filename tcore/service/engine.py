@@ -13,12 +13,13 @@ from pybit.unified_trading import WebSocket
 from tcore.models.coin import Coin, CoinSnapshot
 from tcore.models.config import EngineConfig
 from tcore.models.cvd import CVD
-from tcore.models.enums import OrderSide, EventType, EventCode
+from tcore.models.enums import EventType, EventCode, MarketInterval
 from tcore.models.funding import FundingRate
 from tcore.models.kline import Kline
 from tcore.models.oi import OpenInterest
 from tcore.models.state import PeriodState
 from tcore.models.tick import Ticker
+from tcore.models.trade import Trade
 from tcore.service.database import MarketDataService
 from tcore.service.loader import HistoryDataLoader
 from tcore.utils.session import Session
@@ -103,6 +104,22 @@ class TradingEngine(object):
     ) -> tuple[BaseStrategy, CoinSnapshot, EventCode]:
         return strategy, snapshot, strategy.execute(snapshot)
 
+    @staticmethod
+    def get_period(timestamp: datetime, interval: MarketInterval) -> tuple[datetime, datetime]:
+        timestamp = timestamp.astimezone(timezone.utc)
+        interval_timedelta = timedelta(minutes=interval.value)
+
+        interval_seconds = int(interval_timedelta.total_seconds())
+        timestamp_seconds = int(timestamp.timestamp())
+
+        open_seconds = (timestamp_seconds // interval_seconds) * interval_seconds
+
+        open_time = datetime.fromtimestamp(open_seconds, tz=timezone.utc)
+
+        close_time = open_time + interval_timedelta
+
+        return open_time, close_time
+
     def _enqueue(self, queue: asyncio.Queue, *items: Any) -> None:
         if self._loop is None or self._loop.is_closed():
             return None
@@ -123,11 +140,12 @@ class TradingEngine(object):
         if coin := self._coins.get(symbol):
             coin.is_trade = False
 
-    def _create_state(self, symbol: str, cvd_value: Decimal = Decimal(0)) -> PeriodState:
+    def _create_state(self, symbol: str) -> PeriodState:
         if symbol in self._states:
             logger.warning(f"State for {symbol} already exists")
 
-        self._states[symbol] = PeriodState(last_cvd_value=cvd_value)
+        open_timestamp, close_timestamp = self.get_period(datetime.now(tz=timezone.utc), self._config.interval)
+        self._states[symbol] = PeriodState(open_timestamp, close_timestamp)
 
         return self._states[symbol]
 
@@ -136,60 +154,42 @@ class TradingEngine(object):
         if state is None:
             return None
 
-        if kline := state.last_kline:
-            self._store_kline(symbol, kline)
-
-            period_start = kline.timestamp
-
-            period_end = period_start + timedelta(minutes=self._config.interval.value)
-
-        else:
-            logger.warning(f"[{symbol}] period not closed (trades={state.trade_count})")
-            return None
-
-        self._store_cvd(
-            symbol,
-            CVD(
-                timestamp=period_start,
-                value=state.last_cvd_value
-            )
-        )
-
-        if ticker := state.last_ticker:
-            self._store_open_interest(
-                symbol,
-                OpenInterest(
-                    timestamp=period_end,
-                    open_interest=ticker.open_interest,
-                    single_open_interest=ticker.single_open_interest
-                )
-            )
-
-            self._store_funding_rate(
-                symbol,
-                FundingRate(
-                    timestamp=period_end,
-                    value=ticker.funding_rate
-                )
-            )
-
-            if coin := self._coins.get(symbol):
-                coin.update_ticker(ticker)
-
-        logger.debug(f"[{symbol}] period=({period_start}-{period_end}) trades={state.trade_count}")
-
-        state.reset()
-
         if coin := self._coins.get(symbol):
             if coin.is_actual:
-                self._enqueue(self._snapshot_queue, CoinSnapshot.from_coin(coin))
+                if kline := state.kline:
+                    coin.add_kline(kline)
 
-    def _store_kline(self, symbol: str, kline: Kline) -> None:
-        self._market_service.writer.add(symbol, kline)
+                if open_interest := state.open_interest:
+                    coin.add_open_interest(open_interest)
 
-        if coin := self._coins.get(symbol):
-            if coin.is_actual:
-                coin.add_kline(kline)
+                if funding_rate := state.funding_rate:
+                    coin.add_funding_rate(funding_rate)
+
+                if cvd := state.cvd:
+                    coin.add_cvd(cvd)
+
+        if kline := state.kline:
+            self._market_service.writer.add(symbol, kline)
+
+        if open_interest := state.open_interest:
+            self._market_service.writer.add(symbol, open_interest)
+
+            self._store_open_interest(symbol, open_interest)
+
+        if funding_rate := state.funding_rate:
+            self._market_service.writer.add(symbol, funding_rate)
+
+            self._store_funding_rate(symbol, funding_rate)
+
+        if cvd := state.cvd:
+            self._market_service.writer.add(symbol, cvd)
+
+            self._store_cvd(symbol, cvd)
+
+        new_open_timestamp = state.close_timestamp
+        new_close_timestamp = new_open_timestamp + timedelta(minutes=self._config.interval.value)
+
+        state.close_period(new_open_timestamp, new_close_timestamp)
 
     def _store_cvd(self, symbol: str, cvd: CVD) -> None:
         self._market_service.writer.add(symbol, cvd)
@@ -592,21 +592,12 @@ class TradingEngine(object):
         if not data:
             return None
 
+        state = self._states.get(symbol)
+        if not state:
+            state = self._create_state(symbol)
+
         for trade in data:
-            timestamp = datetime.fromtimestamp(int(trade.get("T")) / 1000, timezone.utc)
-
-            state = self._states.get(symbol)
-            if not state:
-                state = self._create_state(symbol)
-
-            size = Decimal(trade.get("v"))
-
-            if trade.get("S") == OrderSide.BUY.value:
-                state.last_cvd_value += size
-            else:
-                state.last_cvd_value -= size
-
-            state.trade_count += 1
+            state.trades.append(Trade.from_api(trade))
 
     def _process_ticker(self, msg: dict) -> None:
         topic = msg.get("topic", "")
@@ -619,14 +610,13 @@ class TradingEngine(object):
         if not data:
             return None
 
-        timestamp = datetime.fromtimestamp(int(msg.get("ts")) / 1000, timezone.utc)
-        ticker = Ticker.from_api(data, timestamp)
+        ticker = Ticker.from_api(data, datetime.fromtimestamp(int(msg.get("ts")) / 1000, timezone.utc))
 
         state = self._states.get(symbol)
         if not state:
             state = self._create_state(symbol)
 
-        state.last_ticker = ticker
+        state.set_ticker(ticker)
 
     def _process_kline(self, msg: dict) -> None:
         topic = msg.get("topic", "")
@@ -655,59 +645,39 @@ class TradingEngine(object):
             turnover=Decimal(data.get("turnover"))
         )
 
+        state = self._states.get(symbol)
+        if not state:
+            state = self._create_state(symbol)
+
+        state.set_kline(kline)
+
+        if coin := self._coins.get(symbol):
+            if coin.is_actual:
+                if kline := state.kline:
+                    coin.add_kline(kline)
+
+                if open_interest := state.open_interest:
+                    coin.add_open_interest(open_interest)
+
+                if funding_rate := state.funding_rate:
+                    coin.add_funding_rate(funding_rate)
+
+                if cvd := state.cvd:
+                    coin.add_cvd(cvd)
+
         if data.get("confirm"):
-            state = self._states.get(symbol)
-            if not state:
-                state = self._create_state(symbol)
-
-            state.last_kline = kline
-
             self._close_period(symbol)
 
     async def _update_coin_history(self, symbol: str) -> None:
         coin = self._coins.get(symbol)
 
-        if self._config.interval.oi_interval:
-            klines, open_interests, funding_rates = await asyncio.gather(
-                *[
-                    self._history_data_loader.load_klines(
-                        symbol,
-                        self._config.interval.kline_interval,
-                        self._config.history_length
-                    ),
-                    self._history_data_loader.load_open_interest(
-                        symbol,
-                        self._config.interval.oi_interval,
-                        self._config.history_length
-                    ),
-                    self._history_data_loader.load_funding_rates(
-                        symbol,
-                        self._config.history_length
-                    )
-                ]
-            )
+        klines = await self._history_data_loader.load_klines(
+            symbol,
+            self._config.interval.kline_interval,
+            self._config.history_length
+        )
 
-            coin.extend_klines(klines)
-            coin.extend_open_interests(open_interests)
-            coin.extend_funding_rates(funding_rates)
-        else:
-            klines, funding_rates = await asyncio.gather(
-                *[
-                    self._history_data_loader.load_klines(
-                        symbol,
-                        self._config.interval.kline_interval,
-                        self._config.history_length
-                    ),
-                    self._history_data_loader.load_funding_rates(
-                        symbol,
-                        self._config.history_length
-                    )
-
-                ]
-            )
-
-            coin.extend_klines(klines)
-            coin.extend_funding_rates(funding_rates)
+        coin.extend_klines(klines)
 
     def handle_trade(self, msg: dict) -> None:
         self._enqueue(self._market_queue, EventType.TRADE, msg)
@@ -933,6 +903,7 @@ class TradingEngine(object):
             chunk = symbols_to_subscribe[start:start + self._config.max_subscribe_size]
 
             logger.info(f"Download history data ...")
+
             await asyncio.gather(*[self._update_coin_history(symbol) for symbol in chunk if symbol in actual_symbols])
 
             ws = await asyncio.to_thread(self._create_connection, chunk)

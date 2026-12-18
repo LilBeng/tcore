@@ -51,7 +51,8 @@ class CVDDB(Base):
     symbol: Mapped[str] = mapped_column(String(32), primary_key=True)
     timestamp: Mapped[datetime] = mapped_column(TimestampType(), primary_key=True)
 
-    value: Mapped[Decimal] = mapped_column(DecimalType())
+    open: Mapped[Decimal] = mapped_column(DecimalType())
+    close: Mapped[Decimal] = mapped_column(DecimalType())
 
 
 class TradeAccountDB(Base):
