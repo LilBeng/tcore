@@ -930,11 +930,12 @@ class TradingEngine(object):
 
                         coin = self._coins.get(symbol)
                         for task, values in zip(tasks, objects):
-                            if task == DataType.KLINE:
-                                coin.extend_klines(values)
+                            if coin.is_actual:
+                                if task == DataType.KLINE:
+                                    coin.extend_klines(values)
 
-                            if task == DataType.OPEN_INTEREST:
-                                coin.extend_open_interests(values)
+                                if task == DataType.OPEN_INTEREST:
+                                    coin.extend_open_interests(values)
 
                             open_timestamp, close_timestamp = self.get_period(
                                 datetime.now(tz=timezone.utc),
