@@ -11,10 +11,14 @@ class EngineConfig(object):
     instruments_update_timedelta: timedelta         # Интервал обновления списка торговых инструментов
     strategy_workers: int                           # Количество потоков для выполнения стратегий
 
+    # Databases
+    account_database_path: str                         # База данных пользователи
+    trading_database_path: str                      # База данных сделки
+    market_database_path: str
+
     # MarketDataDB
-    database_folder_path: str                       # Путь к папке с файлами базы данных
-    max_records: int = 50_000                       # Максимальное количество хранимых записей
-    buffer_size: int = 60                           # Количество записей в буфере до пакетной записи
+    max_records: int = 10_000                       # Максимальное количество хранимых записей
+    buffer_size: int = 10                           # Количество записей в буфере до пакетной записи
     flush_interval: int = 120                       # Максимальное время ожидания сброса буфера (сек.)
 
     # Bybit
@@ -34,20 +38,24 @@ class EngineConfig(object):
     ws_retry_delay: int = 5                         # Задержка перед повторной попыткой подключения (сек.)
 
     # Memory
-    memory_length: int = 25_000                     # Количество элементов в истории одного инструмента
-
-    # History
-    history_length: int = 50                      # Количество исторических данных для загрузки одного инструмента
+    memory_length: int = 2_500                     # Количество элементов в истории одного инструмента
 
     def __post_init__(self) -> None:
-        os.makedirs(os.path.dirname(self.database_folder_path), exist_ok=True)
+        os.makedirs(os.path.dirname(self.market_database_path), exist_ok=True)
 
         assert self.max_subscribe_size <= 50
 
     @property
-    def url_datetime(self) -> str:
-        filepath = os.path.join(self.database_folder_path, f"{datetime.now().strftime('%Y-%m-%d_%H-%M-%S')}")
-        return f"sqlite+aiosqlite:///{filepath}"
+    def market_url(self) -> str:
+        return f"sqlite+aiosqlite:///{self.market_database_path}"
+
+    @property
+    def account_url(self) -> str:
+        return f"sqlite+aiosqlite:///{self.account_database_path}"
+
+    @property
+    def trading_url(self) -> str:
+        return f"sqlite+aiosqlite:///{self.trading_database_path}"
 
 
 @dataclass(slots=True)

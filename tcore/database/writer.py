@@ -54,6 +54,26 @@ class MarketDataDBWriter(object):
     def add(self, symbol: str, data: Record) -> None:
         self._queue.put_nowait(DatabaseRecord(symbol, data))
 
+    def add_many(self, symbol: str, data: list[Record]) -> None:
+        for record in data:
+            self._queue.put_nowait(DatabaseRecord(symbol, record))
+
+    async def write_many(self, symbol: str, data: list[Record]) -> None:
+        if not data:
+            return
+
+        grouped: defaultdict[type[Record], list[Record]] = defaultdict(list)
+
+        for record in data:
+            grouped[type(record)].append(record)
+
+        for data_type, records in grouped.items():
+            repository = self._repositories[data_type]
+
+            for start in range(0, len(records), self._buffer_size):
+                batch = records[start:start + self._buffer_size]
+                await repository.add_many(symbol, batch)
+
     async def flush(self, symbol: str) -> None:
         for (buffer_symbol, data_type), buffer in list(self._buffers.items()):
             if buffer_symbol != symbol or not buffer:

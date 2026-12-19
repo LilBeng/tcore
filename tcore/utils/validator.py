@@ -40,6 +40,6 @@ class CoinValidator(object):
                 self.ratio_y.validate(coin.instrument.risk_parameters.ratio_y),
                 self.funding_rate.validate(coin.ticker.funding_rate),
                 self.volume_24h.validate(coin.ticker.volume_24h),
-                self.volume_24h.validate(coin.ticker.turnover_24h)
+                self.turnover_24h.validate(coin.ticker.turnover_24h)
             ]
         )

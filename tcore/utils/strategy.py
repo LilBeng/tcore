@@ -22,8 +22,10 @@ class StrategyData:
 
 
 class BaseStrategy(ABC):
-    def __init__(self, interval: MarketInterval) -> None:
+    def __init__(self, interval: MarketInterval, downloads: dict[DataType, int]) -> None:
         self._interval = interval
+
+        self._downloads = downloads
 
     @classmethod
     def name(cls) -> str:
@@ -34,12 +36,24 @@ class BaseStrategy(ABC):
         return self._interval
 
     @property
-    def close_timestamp(self) -> datetime:
-        dt = datetime.now(timezone.utc)
-        return dt.replace(
-            minute=(dt.minute // self._interval.value) * self._interval.value,
-            second=0, microsecond=0,
-        )
+    def downloads(self) -> dict[DataType, int]:
+        return self._downloads
+
+    @staticmethod
+    def get_period(timestamp: datetime, interval: MarketInterval) -> tuple[datetime, datetime]:
+        timestamp = timestamp.astimezone(timezone.utc)
+        interval_timedelta = timedelta(minutes=interval.value)
+
+        interval_seconds = int(interval_timedelta.total_seconds())
+        timestamp_seconds = int(timestamp.timestamp())
+
+        open_seconds = (timestamp_seconds // interval_seconds) * interval_seconds
+
+        open_time = datetime.fromtimestamp(open_seconds, tz=timezone.utc)
+
+        close_time = open_time + interval_timedelta
+
+        return open_time, close_time
 
     @staticmethod
     def get_value_changes(
@@ -88,10 +102,6 @@ class BaseStrategy(ABC):
                 changes.append((current - previous) / previous * 100)
         return changes
 
-    @property
-    def open_timestamp(self) -> datetime:
-        return self.close_timestamp - timedelta(minutes=self._interval.value)
-
     @abstractmethod
     def execute(self, snapshot: CoinSnapshot) -> EventCode:
         ...
@@ -102,7 +112,10 @@ class BaseStrategy(ABC):
             intervals: tuple = (MarketInterval.M5, MarketInterval.M15, MarketInterval.M30, MarketInterval.H1),
             length: int = 1
     ) -> StrategyData:
-        strategy_data = StrategyData(snapshot.symbol, self.open_timestamp, self.close_timestamp)
+
+        open_timestamp, close_timestamp = self.get_period(datetime.now(tz=timezone.utc), self.interval)
+
+        strategy_data = StrategyData(snapshot.symbol, open_timestamp, close_timestamp)
         for interval in intervals:
             for value_type in ValueType:
                 strategy_data.values[interval][value_type] = self.get_value_changes(
@@ -116,8 +129,8 @@ class BaseStrategy(ABC):
 
 
 class Strategy(BaseStrategy):
-    def __init__(self, interval: MarketInterval) -> None:
-        super().__init__(interval)
+    def __init__(self, interval: MarketInterval, downloads: dict[DataType, int]) -> None:
+        super().__init__(interval, downloads)
 
         self._tracking: set[str] = set()
 

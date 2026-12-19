@@ -13,14 +13,14 @@ from pybit.unified_trading import WebSocket
 from tcore.models.coin import Coin, CoinSnapshot
 from tcore.models.config import EngineConfig
 from tcore.models.cvd import CVD
-from tcore.models.enums import EventType, EventCode, MarketInterval
+from tcore.models.enums import EventType, EventCode, MarketInterval, DataType
 from tcore.models.funding import FundingRate
 from tcore.models.kline import Kline
 from tcore.models.oi import OpenInterest
 from tcore.models.state import PeriodState
 from tcore.models.tick import Ticker
 from tcore.models.trade import Trade
-from tcore.service.database import MarketDataService
+from tcore.service.database import MarketDataService, TradeAccountService
 from tcore.service.loader import HistoryDataLoader
 from tcore.utils.session import Session
 from tcore.utils.strategy import BaseStrategy
@@ -45,10 +45,14 @@ class TradingEngine(object):
         self._states: dict[str, PeriodState] = {}
 
         self._market_service = MarketDataService(
-            url=self._config.url_datetime,
+            url=self._config.market_url,
             max_records=self._config.max_records,
             buffer_size=self._config.buffer_size,
             flush_interval=self._config.flush_interval
+        )
+
+        self._account_service = TradeAccountService(
+            url=self._config.account_url
         )
 
         self._history_data_loader = HistoryDataLoader(
@@ -120,6 +124,16 @@ class TradingEngine(object):
 
         return open_time, close_time
 
+    @staticmethod
+    def merge_requirements(*dicts: dict) -> dict:
+        result = defaultdict(int)
+
+        for data in dicts:
+            for key, value in data.items():
+                result[key] = max(result[key], value)
+
+        return dict(result)
+
     def _enqueue(self, queue: asyncio.Queue, *items: Any) -> None:
         if self._loop is None or self._loop.is_closed():
             return None
@@ -149,7 +163,7 @@ class TradingEngine(object):
 
         return self._states[symbol]
 
-    def _close_period(self, symbol: str) -> None:
+    def _update_data(self, symbol: str) -> None:
         state = self._states.get(symbol)
         if state is None:
             return None
@@ -167,6 +181,13 @@ class TradingEngine(object):
 
                 if cvd := state.cvd:
                     coin.add_cvd(cvd)
+
+    def _close_period(self, symbol: str) -> None:
+        state = self._states.get(symbol)
+        if state is None:
+            return None
+
+        self._update_data(symbol)
 
         if kline := state.kline:
             self._market_service.writer.add(symbol, kline)
@@ -190,6 +211,10 @@ class TradingEngine(object):
         new_close_timestamp = new_open_timestamp + timedelta(minutes=self._config.interval.value)
 
         state.close_period(new_open_timestamp, new_close_timestamp)
+
+        if coin := self._coins.get(symbol):
+            if coin.is_actual:
+                self._enqueue(self._snapshot_queue, CoinSnapshot.from_coin(coin))
 
     def _store_cvd(self, symbol: str, cvd: CVD) -> None:
         self._market_service.writer.add(symbol, cvd)
@@ -284,14 +309,7 @@ class TradingEngine(object):
                 results = await asyncio.gather(*futures)
 
                 for strategy, snapshot, event in results:
-                    logger.debug(f"[{snapshot.symbol}] Event: {event.name}")
-
-                    if event != EventCode.WAITING:
-                        await self.event.send_async(
-                            self.__class__.__name__,
-                            event=event,
-                            data=strategy.get_data(snapshot)
-                        )
+                    logger.info(f"[{snapshot.symbol}] Event: {event.name}")
 
                     if event == EventCode.ENTRY:
                         self._open_trade(snapshot.symbol)
@@ -651,33 +669,10 @@ class TradingEngine(object):
 
         state.set_kline(kline)
 
-        if coin := self._coins.get(symbol):
-            if coin.is_actual:
-                if kline := state.kline:
-                    coin.add_kline(kline)
-
-                if open_interest := state.open_interest:
-                    coin.add_open_interest(open_interest)
-
-                if funding_rate := state.funding_rate:
-                    coin.add_funding_rate(funding_rate)
-
-                if cvd := state.cvd:
-                    coin.add_cvd(cvd)
+        self._update_data(symbol)
 
         if data.get("confirm"):
             self._close_period(symbol)
-
-    async def _update_coin_history(self, symbol: str) -> None:
-        coin = self._coins.get(symbol)
-
-        klines = await self._history_data_loader.load_klines(
-            symbol,
-            self._config.interval.kline_interval,
-            self._config.history_length
-        )
-
-        coin.extend_klines(klines)
 
     def handle_trade(self, msg: dict) -> None:
         self._enqueue(self._market_queue, EventType.TRADE, msg)
@@ -751,7 +746,7 @@ class TradingEngine(object):
                         await asyncio.to_thread(new_ws.exit)
                         return
 
-                    logger.info("New WebSocket created for %s", symbol)
+                    logger.info(f"New WebSocket #{len(self._ws_connections)} created for {symbol}")
                     return None
 
             # Работаем с выбранным соединением независимо от остальных.
@@ -776,19 +771,14 @@ class TradingEngine(object):
                 # Глобальная блокировка здесь уже не удерживается.
                 ws.subscribe("tickers.{symbol}", self.handle_ticker, [symbol])
                 ws.subscribe("publicTrade.{symbol}", self.handle_trade, [symbol])
-                ws.subscribe(
-                    f"kline.{self._config.interval.value}.{{symbol}}",
-                    self.handle_kline,
-                    [symbol]
-                )
+                ws.subscribe(f"kline.{self._config.interval.value}.{{symbol}}", self.handle_kline, [symbol])
 
                 async with self._connection_lock:
                     self._ws_connections[ws].add(symbol)
 
                 logger.info(
-                    "Symbol added: %s, socket_symbols=%d",
-                    symbol,
-                    len(self._ws_connections[ws])
+                    f"WebSocket #{len(self._ws_connections)} - Symbol added: {symbol}, "
+                    f"symbols={len(self._ws_connections[ws])}",
                 )
 
                 return None
@@ -859,12 +849,17 @@ class TradingEngine(object):
 
         await self._market_service.start()
 
+        await self._account_service.start()
+
         self._coins = await self._get_coins(symbols)
 
         symbols_to_subscribe = list(self._coins)
         if not symbols_to_subscribe:
             logger.warning("No symbols to subscribe")
+
             await self._market_service.stop()
+            await self._account_service.stop()
+
             return None
 
         self._loop = asyncio.get_running_loop()
@@ -893,33 +888,77 @@ class TradingEngine(object):
             name="instruments-updater-worker"
         )
 
+        self._connection_monitor_task = asyncio.create_task(
+            self._worker_monitor_connections(),
+            name="websocket-watchdog-worker"
+        )
+
         self._strategy_executor = ThreadPoolExecutor(
             max_workers=self._config.strategy_workers,
             thread_name_prefix="strategy-executor"
         )
 
+        downloads = self.merge_requirements(*[strategy.downloads for strategy in self._strategies])
+
         actual_symbols = set([coin.instrument.symbol for coin in self._coins.values() if coin.is_actual])
         for start in range(0, len(symbols_to_subscribe), self._config.max_subscribe_size):
             chunk = symbols_to_subscribe[start:start + self._config.max_subscribe_size]
 
-            logger.info(f"Download history data ...")
+            if downloads:
+                for symbol in chunk:
+                    if symbol not in actual_symbols:
+                        # Подписываемся на рыночные данные
+                        await self.subscribe_symbol(symbol)
+                    else:
+                        tasks = {}
+                        if DataType.KLINE in downloads:
+                            tasks[DataType.KLINE] = self._history_data_loader.load_klines(
+                                symbol,
+                                self._config.interval.kline_interval,
+                                downloads.get(DataType.KLINE)
+                            )
 
-            await asyncio.gather(*[self._update_coin_history(symbol) for symbol in chunk if symbol in actual_symbols])
+                        if DataType.OPEN_INTEREST in downloads:
+                            if self._config.interval.oi_interval:
+                                tasks[DataType.KLINE] = self._history_data_loader.load_open_interest(
+                                    symbol,
+                                    self._config.interval.oi_interval,
+                                    downloads.get(DataType.KLINE)
+                                )
 
-            ws = await asyncio.to_thread(self._create_connection, chunk)
+                        objects = await asyncio.gather(*tasks.values())
 
-            async with self._connection_lock:
-                self._ws_connections[ws] = set(chunk)
-                self._ws_locks[ws] = asyncio.Lock()
+                        coin = self._coins.get(symbol)
+                        for task, values in zip(tasks, objects):
+                            if task == DataType.KLINE:
+                                coin.extend_klines(values)
 
-            logger.info(f"WebSocket #{len(self._ws_connections)}: {len(chunk)} symbols")
+                            if task == DataType.OPEN_INTEREST:
+                                coin.extend_open_interests(values)
+
+                            open_timestamp, close_timestamp = self.get_period(
+                                datetime.now(tz=timezone.utc),
+                                self._config.interval
+                            )
+
+                            if values[-1].timestamp == open_timestamp:
+                                self._market_service.writer.add_many(symbol, values[:-1])
+                            else:
+                                self._market_service.writer.add_many(symbol, values)
+
+                        # Подписываемся на рыночные данные
+                        await self.subscribe_symbol(symbol)
+
+            else:
+                ws = await asyncio.to_thread(self._create_connection, chunk)
+
+                async with self._connection_lock:
+                    self._ws_connections[ws] = set(chunk)
+                    self._ws_locks[ws] = asyncio.Lock()
+
+                logger.info(f"WebSocket #{len(self._ws_connections)}: {len(chunk)} symbols")
 
         logger.info(f"Market stream started: {len(self._ws_connections)} WebSockets")
-
-        self._connection_monitor_task = asyncio.create_task(
-            self._worker_monitor_connections(),
-            name="websocket-watchdog"
-        )
 
     async def stop(self) -> None:
         if not self._running:
@@ -988,6 +1027,8 @@ class TradingEngine(object):
         self._states.clear()
 
         await self._market_service.stop()
+
+        await self._account_service.stop()
 
         self._loop = None
 
