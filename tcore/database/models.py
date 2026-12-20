@@ -1,18 +1,20 @@
 from datetime import datetime
 from decimal import Decimal
+from typing import Optional
 
-from sqlalchemy import String, Boolean, Integer, func, Float, DateTime
+from sqlalchemy import String, Boolean, Integer, func, Float, DateTime, Enum, Index, text, ForeignKey
 from sqlalchemy.ext.asyncio import AsyncAttrs
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 from tcore.database.decorators import DecimalType, TimestampType
+from tcore.models.enums import Category, TradeSide, TradeStatus, PositionIdx, TradingMode
 
 
 class Base(AsyncAttrs, DeclarativeBase):
     __abstract__ = True
 
 
-class KlineDB(Base):
+class KlineObjectDAO(Base):
     __tablename__ = "klines"
 
     symbol: Mapped[str] = mapped_column(String(32), primary_key=True)
@@ -26,7 +28,7 @@ class KlineDB(Base):
     turnover: Mapped[Decimal] = mapped_column(DecimalType())
 
 
-class OpenInterestDB(Base):
+class OpenInterestObjectDAO(Base):
     __tablename__ = "open_interests"
 
     symbol: Mapped[str] = mapped_column(String(32), primary_key=True)
@@ -36,7 +38,7 @@ class OpenInterestDB(Base):
     single_open_interest: Mapped[Decimal] = mapped_column(DecimalType())
 
 
-class FundingRateDB(Base):
+class FundingRateObjectDAO(Base):
     __tablename__ = "funding_rates"
 
     symbol: Mapped[str] = mapped_column(String(32), primary_key=True)
@@ -45,7 +47,7 @@ class FundingRateDB(Base):
     value: Mapped[Decimal] = mapped_column(DecimalType())
 
 
-class CVDDB(Base):
+class CVDObjectDAO(Base):
     __tablename__ = "cvds"
 
     symbol: Mapped[str] = mapped_column(String(32), primary_key=True)
@@ -55,11 +57,16 @@ class CVDDB(Base):
     close: Mapped[Decimal] = mapped_column(DecimalType())
 
 
-class TradeAccountDB(Base):
+class TradeAccountDAO(Base):
     __tablename__ = "trade_accounts"
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=False)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+
+    trading_mode: Mapped[TradingMode] = mapped_column(Enum(TradingMode), nullable=False,)
+
+    demo: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    testnet: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
 
     api_key: Mapped[str] = mapped_column(String(512), nullable=True)
     api_secret_key: Mapped[str] = mapped_column(String(512), nullable=True)
@@ -69,11 +76,56 @@ class TradeAccountDB(Base):
     max_daily_loss_percent: Mapped[float] = mapped_column(Float, nullable=False)
     max_open_positions: Mapped[int] = mapped_column(Integer, nullable=False)
 
-    created_at: Mapped[datetime] = mapped_column(
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         server_default=func.now(),
+        onupdate=func.now(),
         nullable=False
     )
+
+
+class TradePositionDAO(Base):
+    __tablename__ = "positions"
+
+    __table_args__ = (
+        Index(
+            "uq_positions_active_account_symbol_idx",
+            "account_id",
+            "symbol",
+            "position_idx",
+            unique=True,
+            sqlite_where=text(
+                "status IN ('OPENING', 'OPEN', 'CLOSING', 'UNKNOWN')"
+            ),
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    account_id: Mapped[int] = mapped_column(ForeignKey("trade_accounts.id", ondelete="RESTRICT"), nullable=False)
+    symbol: Mapped[str] = mapped_column(String(32), nullable=False)
+    category: Mapped[Category] = mapped_column(Enum(Category), nullable=False)
+    side: Mapped[TradeSide] = mapped_column(Enum(TradeSide), nullable=False)
+    position_idx: Mapped[PositionIdx] = mapped_column(Enum(PositionIdx), nullable=False, default=PositionIdx.ONE_WAY)
+    status: Mapped[TradeStatus] = mapped_column(Enum(TradeStatus), nullable=False, default=TradeStatus.OPENING)
+
+    initial_qty: Mapped[Decimal] = mapped_column(DecimalType(), nullable=False)
+    qty: Mapped[Decimal] = mapped_column(DecimalType(), nullable=False)
+
+    entry_price: Mapped[Optional[Decimal]] = mapped_column(DecimalType())
+    stop_loss: Mapped[Optional[Decimal]] = mapped_column(DecimalType())
+    take_profit: Mapped[Optional[Decimal]] = mapped_column(DecimalType())
+    exit_price: Mapped[Optional[Decimal]] = mapped_column(DecimalType())
+
+    entry_order_id: Mapped[Optional[str]] = mapped_column(String(64))
+    exit_order_id: Mapped[Optional[str]] = mapped_column(String(64))
+
+    entry_order_link_id: Mapped[Optional[str]] = mapped_column(String(36), unique=True)
+    exit_order_link_id: Mapped[Optional[str]] = mapped_column(String(36), unique=True)
+
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    opened_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
+    closed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         server_default=func.now(),

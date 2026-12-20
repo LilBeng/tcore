@@ -1,8 +1,8 @@
 import os
 from dataclasses import dataclass
-from datetime import timedelta, datetime
+from datetime import timedelta
 
-from tcore.models.enums import Category, MarketInterval
+from tcore.models.enums import Category, MarketInterval, TradingMode
 
 
 @dataclass(slots=True)
@@ -12,9 +12,8 @@ class EngineConfig(object):
     strategy_workers: int                           # Количество потоков для выполнения стратегий
 
     # Databases
-    account_database_path: str                         # База данных пользователи
-    trading_database_path: str                      # База данных сделки
-    market_database_path: str
+    trading_database_path: str                        # База данных торговля
+    market_database_path: str                       # База данных данные
 
     # MarketDataDB
     max_records: int = 10_000                       # Максимальное количество хранимых записей
@@ -22,6 +21,7 @@ class EngineConfig(object):
     flush_interval: int = 120                       # Максимальное время ожидания сброса буфера (сек.)
 
     # Bybit
+    trading_mode = TradingMode.LIVE                 # Режим торговли
     category: Category = Category.LINEAR            # Категория рынка Bybit
     interval: MarketInterval = MarketInterval.M5    # Интервал данных
     max_subscribe_size: int = 50                    # Максимальное количество символов в одном WebSocket-подключении
@@ -48,10 +48,6 @@ class EngineConfig(object):
     @property
     def market_url(self) -> str:
         return f"sqlite+aiosqlite:///{self.market_database_path}"
-
-    @property
-    def account_url(self) -> str:
-        return f"sqlite+aiosqlite:///{self.account_database_path}"
 
     @property
     def trading_url(self) -> str:

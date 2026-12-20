@@ -5,10 +5,6 @@ from typing import Optional
 from tcore.models.kline import Kline
 
 
-def _closes(klines: list[Kline]) -> list[Decimal]:
-    return [k.close for k in klines]
-
-
 def sma(values: list[Decimal], period: int) -> list[Decimal]:
     if period <= 0:
         raise ValueError(f"period must be positive, got {period}")

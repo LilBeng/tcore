@@ -3,16 +3,16 @@ from typing import Optional
 
 from sqlalchemy import func, select, case
 
-from tcore.database.models import FundingRateDB
+from tcore.database.models import FundingRateObjectDAO
 from tcore.database.repositories.base import BaseRepository
 from tcore.models.enums import MarketInterval
 from tcore.models.funding import FundingRate
 
 
-class FundingRateRepository(BaseRepository[FundingRateDB, FundingRate]):
-    model = FundingRateDB
+class FundingRateRepository(BaseRepository[FundingRateObjectDAO, FundingRate]):
+    model = FundingRateObjectDAO
 
-    def _to_entity(self, model: FundingRateDB) -> FundingRate:
+    def _to_entity(self, model: FundingRateObjectDAO) -> FundingRate:
         return FundingRate(
             timestamp=model.timestamp,
             value=model.value

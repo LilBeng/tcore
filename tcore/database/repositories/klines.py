@@ -3,16 +3,16 @@ from typing import Optional
 
 from sqlalchemy import func, select, case
 
-from tcore.database.models import KlineDB
+from tcore.database.models import KlineObjectDAO
 from tcore.database.repositories.base import BaseRepository
 from tcore.models.enums import MarketInterval
 from tcore.models.kline import Kline
 
 
-class KlineRepository(BaseRepository[KlineDB, Kline]):
-    model = KlineDB
+class KlineRepository(BaseRepository[KlineObjectDAO, Kline]):
+    model = KlineObjectDAO
 
-    def _to_entity(self, model: KlineDB) -> Kline:
+    def _to_entity(self, model: KlineObjectDAO) -> Kline:
         return Kline(
             timestamp=model.timestamp,
             open=model.open,

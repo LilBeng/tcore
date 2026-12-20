@@ -1,8 +1,10 @@
-from typing import Optional
+from typing import Optional, Any
 
-from tcore.database.database import MarketDataDB, TradeAccountDB
+from tcore.database.database import MarketDataDB, TradeDataDB
 from tcore.database.writer import MarketDataDBWriter
-from tcore.models.user import TradeAccount
+from tcore.models.account import TradeAccount
+from tcore.models.enums import PositionIdx
+from tcore.models.position import TradePosition
 
 
 class MarketDataService(object):
@@ -26,9 +28,9 @@ class MarketDataService(object):
         await self.database.close()
 
 
-class TradeAccountService(object):
+class TradeDataService(object):
     def __init__(self, url: str) -> None:
-        self.database = TradeAccountDB(url)
+        self.database = TradeDataDB(url)
 
     async def start(self) -> None:
         await self.database.initialize()
@@ -50,3 +52,26 @@ class TradeAccountService(object):
 
     async def delete_account(self, account_id: int) -> None:
         await self.database.accounts.delete(account_id)
+
+    async def add_position(self, position: TradePosition) -> TradePosition:
+        return await self.database.positions.add(position)
+
+    async def get_position(self, position_id: int) -> Optional[TradePosition]:
+        return await self.database.positions.get(position_id)
+
+    async def get_positions(self, account_id: Optional[int] = None) -> list[TradePosition]:
+        return await self.database.positions.get_positions(account_id)
+
+    async def get_active_positions(self, account_id: Optional[int] = None) -> list[TradePosition]:
+        return await self.database.positions.get_active(account_id)
+
+    async def get_active_position(
+            self,
+            account_id: int,
+            symbol: str,
+            position_idx: PositionIdx
+    ) -> Optional[TradePosition]:
+        return await self.database.positions.get_active_position(account_id, symbol, position_idx)
+
+    async def update_position(self, position_id: int, **values: Any) -> TradePosition:
+        return await self.database.positions.update(position_id, **values)

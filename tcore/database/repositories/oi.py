@@ -3,16 +3,16 @@ from typing import Optional
 
 from sqlalchemy import func, select, case
 
-from tcore.database.models import OpenInterestDB
+from tcore.database.models import OpenInterestObjectDAO
 from tcore.database.repositories.base import BaseRepository
 from tcore.models.enums import MarketInterval
 from tcore.models.oi import OpenInterest
 
 
-class OpenInterestRepository(BaseRepository[OpenInterestDB, OpenInterest]):
-    model = OpenInterestDB
+class OpenInterestRepository(BaseRepository[OpenInterestObjectDAO, OpenInterest]):
+    model = OpenInterestObjectDAO
 
-    def _to_entity(self, model: OpenInterestDB) -> OpenInterest:
+    def _to_entity(self, model: OpenInterestObjectDAO) -> OpenInterest:
         return OpenInterest(
             timestamp=model.timestamp,
             open_interest=model.open_interest,

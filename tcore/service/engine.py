@@ -10,17 +10,18 @@ from typing import Optional, Any
 from blinker import Signal
 from pybit.unified_trading import WebSocket
 
+from tcore.models.account import TradeAccount
 from tcore.models.coin import Coin, CoinSnapshot
 from tcore.models.config import EngineConfig
 from tcore.models.cvd import CVD
-from tcore.models.enums import EventType, EventCode, MarketInterval, DataType
+from tcore.models.enums import EventType, EventCode, MarketInterval, DataType, TradingMode
 from tcore.models.funding import FundingRate
 from tcore.models.kline import Kline
 from tcore.models.oi import OpenInterest
 from tcore.models.state import PeriodState
 from tcore.models.tick import Ticker
 from tcore.models.trade import Trade
-from tcore.service.database import MarketDataService, TradeAccountService
+from tcore.service.database import MarketDataService, TradeDataService
 from tcore.service.loader import HistoryDataLoader
 from tcore.utils.session import Session
 from tcore.utils.strategy import BaseStrategy
@@ -41,8 +42,10 @@ class TradingEngine(object):
             assert config.interval <= strategy.interval
 
         self._coins: dict[str, Coin] = {}
-        self._ws_connections: dict[WebSocket, set[str]] = defaultdict(set)
         self._states: dict[str, PeriodState] = {}
+        self._accounts: dict[int, TradeAccount] = {}
+
+        self._ws_connections: dict[WebSocket, set[str]] = defaultdict(set)
 
         self._market_service = MarketDataService(
             url=self._config.market_url,
@@ -51,8 +54,8 @@ class TradingEngine(object):
             flush_interval=self._config.flush_interval
         )
 
-        self._account_service = TradeAccountService(
-            url=self._config.account_url
+        self._trade_data_service = TradeDataService(
+            url=self._config.trading_url
         )
 
         self._history_data_loader = HistoryDataLoader(
@@ -61,7 +64,8 @@ class TradingEngine(object):
                 pool_maxsize=self._config.pool_maxsize,
                 max_retries=self._config.max_retries,
                 backoff_factor=self._config.backoff_factor,
-                testnet=False
+                testnet=self._config.trading_mode == TradingMode.TESTNET,
+                demo=self._config.trading_mode == TradingMode.DEMO
             )
         )
 
@@ -575,7 +579,8 @@ class TradingEngine(object):
 
     def _create_connection(self, symbols: list[str]) -> WebSocket:
         ws = WebSocket(
-            testnet=False,
+            testnet=self._config.trading_mode == TradingMode.TESTNET,
+            demo=self._config.trading_mode == TradingMode.DEMO,
             channel_type=self._config.category.value
         )
 
@@ -849,7 +854,7 @@ class TradingEngine(object):
 
         await self._market_service.start()
 
-        await self._account_service.start()
+        await self._trade_data_service.start()
 
         self._coins = await self._get_coins(symbols)
 
@@ -858,7 +863,7 @@ class TradingEngine(object):
             logger.warning("No symbols to subscribe")
 
             await self._market_service.stop()
-            await self._account_service.stop()
+            await self._trade_data_service.stop()
 
             return None
 
@@ -986,10 +991,7 @@ class TradingEngine(object):
             self._connection_monitor_task = None
 
         async with self._connection_lock:
-            connections = [
-                (ws, self._ws_locks.get(ws))
-                for ws in self._ws_connections
-            ]
+            connections = [(ws, self._ws_locks.get(ws)) for ws in self._ws_connections]
 
         for ws, ws_lock in connections:
             if ws_lock is None:
@@ -1025,11 +1027,13 @@ class TradingEngine(object):
             self._strategy_executor.shutdown(wait=True)
             self._strategy_executor = None
 
+        self._coins.clear()
         self._states.clear()
+        self._accounts.clear()
 
         await self._market_service.stop()
 
-        await self._account_service.stop()
+        await self._trade_data_service.stop()
 
         self._loop = None
 

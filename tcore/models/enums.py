@@ -46,6 +46,31 @@ class OrderSide(str, Enum):
     SELL = "Sell"  # Мейкер продал (Тейкер купил)
 
 
+class TradingMode(str, Enum):
+    TESTNET = "testnet"
+    DEMO = "demo"
+    LIVE = "live"
+
+
+class TradeStatus(int, Enum):
+    OPENING = 0  # Открывается
+    OPEN = 1  # Открыта
+    CLOSING = 2  # Закрывается
+    CLOSED = 3  # Закрыта
+    UNKNOWN = 4  # Не определена
+
+
+class TradeSide(int, Enum):
+    LONG = 0
+    SHORT = 1
+
+
+class PositionIdx(int, Enum):
+    ONE_WAY = 0       # One-Way Mode
+    HEDGE_LONG = 1    # Hedge Mode — Long
+    HEDGE_SHORT = 2   # Hedge Mode — Short
+
+
 class MarketInterval(int, Enum):
     M1 = 1  # 1 минута
     M5 = 5  # 5 минут

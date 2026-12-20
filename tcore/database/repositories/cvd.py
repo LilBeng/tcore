@@ -3,16 +3,16 @@ from typing import Optional
 
 from sqlalchemy import func, select, case
 
-from tcore.database.models import CVDDB
+from tcore.database.models import CVDObjectDAO
 from tcore.database.repositories.base import BaseRepository
 from tcore.models.cvd import CVD
 from tcore.models.enums import MarketInterval
 
 
-class CVDRepository(BaseRepository[CVDDB, CVD]):
-    model = CVDDB
+class CVDRepository(BaseRepository[CVDObjectDAO, CVD]):
+    model = CVDObjectDAO
 
-    def _to_entity(self, model: CVDDB) -> CVD:
+    def _to_entity(self, model: CVDObjectDAO) -> CVD:
         return CVD(
             timestamp=model.timestamp,
             open=model.open,
