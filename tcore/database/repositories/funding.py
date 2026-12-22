@@ -6,7 +6,7 @@ from sqlalchemy import func, select, case
 from tcore.database.models import FundingRateObjectDAO
 from tcore.database.repositories.base import BaseRepository
 from tcore.models.enums import MarketInterval
-from tcore.models.funding import FundingRate
+from tcore.models.market import FundingRate
 
 
 class FundingRateRepository(BaseRepository[FundingRateObjectDAO, FundingRate]):

@@ -8,7 +8,7 @@ from tcore.models.enums import TradingMode
 @dataclass(slots=True)
 class TradeAccount:
     id: int
-    is_active: bool = True
+    is_active: bool = False
 
     trading_mode: TradingMode = TradingMode.LIVE    # Режим торговли
 

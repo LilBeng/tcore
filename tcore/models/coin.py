@@ -5,12 +5,13 @@ from operator import attrgetter
 from typing import Union, TypeAlias, Self, Optional
 
 from tcore.models.cvd import CVD
-from tcore.models.enums import DataType, MarketInterval
 from tcore.models.funding import FundingRate
 from tcore.models.instrument import Instrument
 from tcore.models.kline import Kline
 from tcore.models.oi import OpenInterest
 from tcore.models.tick import Ticker
+
+from tcore.models.enums import DataType, MarketInterval
 from tcore.utils.aggregator import DataAggregator
 
 Data: TypeAlias = Union[Kline, OpenInterest, FundingRate, CVD]
@@ -26,7 +27,6 @@ class Coin:
     cvds: list[CVD] = field(default_factory=list)
     max_len: int = 25_000
     is_actual: bool = True
-    is_trade: bool = False
 
     def set_max_len(self, max_len: int) -> None:
         self.max_len = max_len

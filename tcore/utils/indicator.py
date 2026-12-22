@@ -2,7 +2,7 @@ from decimal import Decimal
 from math import sqrt
 from typing import Optional
 
-from tcore.models.kline import Kline
+from tcore.models.market import Kline
 
 
 def sma(values: list[Decimal], period: int) -> list[Decimal]:

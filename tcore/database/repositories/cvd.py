@@ -5,8 +5,8 @@ from sqlalchemy import func, select, case
 
 from tcore.database.models import CVDObjectDAO
 from tcore.database.repositories.base import BaseRepository
-from tcore.models.cvd import CVD
 from tcore.models.enums import MarketInterval
+from tcore.models.market import CVD
 
 
 class CVDRepository(BaseRepository[CVDObjectDAO, CVD]):
@@ -52,7 +52,7 @@ class CVDRepository(BaseRepository[CVDObjectDAO, CVD]):
                 self.model.close,
                 period,
                 first,
-                last,
+                last
             )
             .where(self.model.symbol == symbol)
             .subquery()
@@ -66,7 +66,7 @@ class CVDRepository(BaseRepository[CVDObjectDAO, CVD]):
                 ).label("open"),
                 func.max(
                     case((subquery.c.last == 1, subquery.c.close))
-                ).label("close"),
+                ).label("close")
             )
             .group_by(subquery.c.period)
             .order_by(subquery.c.period.desc())

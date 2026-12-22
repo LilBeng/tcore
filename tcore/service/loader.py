@@ -1,23 +1,20 @@
 import asyncio
 import logging
 import time
+from decimal import Decimal
 from functools import partial
 from typing import Optional
 
 from pybit.unified_trading import HTTP
 
-from tcore.models.enums import KlineInterval, Category, InstrumentStatus, OIInterval
-from tcore.models.funding import FundingRate
-from tcore.models.history import TradeHistory
-from tcore.models.instrument import Instrument
-from tcore.models.kline import Kline
-from tcore.models.oi import OpenInterest
-from tcore.models.tick import Ticker
+from tcore.models.enums import KlineInterval, Category, InstrumentStatus, OIInterval, OrderSide, PositionIdx
+from tcore.models.market import Instrument, Ticker, Kline, OpenInterest, FundingRate, TradeHistory
+from tcore.models.trading import OrderReceipt, ExchangePosition, TradeOrder, TradeExecution
 
 logger = logging.getLogger(__name__)
 
 
-class HistoryDataLoader(object):
+class ByBitAPI(object):
     def __init__(self, session: HTTP) -> None:
         self.session = session
 
@@ -27,14 +24,14 @@ class HistoryDataLoader(object):
             try:
                 resp = await asyncio.to_thread(fetch_func)
                 if resp['retCode'] != 0:
-                    raise ValueError(resp.get('retMsg', 'Unknown API error'))
+                    logger.error(resp.get('retMsg', 'Unknown API error'))
 
                 return resp
 
             except (ValueError, Exception) as e:
                 if attempt == max_retries:
                     logger.error(f"{error_msg} after {max_retries} attempts: {e}")
-                    raise
+                    return {}
 
                 delay = 2 ** attempt
                 logger.warning(
@@ -284,3 +281,152 @@ class HistoryDataLoader(object):
         sorted_items = sorted(items, key=lambda x: int(x.get('time', 0)))
 
         return [TradeHistory.from_api(item) for item in sorted_items]
+
+    async def place_market_order(
+            self,
+            symbol: str,
+            side: OrderSide,
+            qty: Decimal,
+            position_idx: PositionIdx,
+            order_link_id: str,
+            category: Category = Category.LINEAR,
+            reduce_only: bool = False,
+    ) -> Optional[OrderReceipt]:
+        """Отправляет рыночную заявку без автоматического повтора."""
+
+        if qty <= 0:
+            raise ValueError("Order quantity must be greater than zero")
+
+        if not order_link_id:
+            raise ValueError("order_link_id cannot be empty")
+
+        params = {
+            "category": category.value,
+            "symbol": symbol,
+            "side": side.value,
+            "orderType": "Market",
+            "qty": format(qty, "f"),
+            "positionIdx": position_idx.value,
+            "orderLinkId": order_link_id,
+            "reduceOnly": reduce_only,
+        }
+
+        resp = await asyncio.to_thread(
+            partial(self.session.place_order, **params)
+        )
+
+        if resp["retCode"] != 0:
+            logger.error("Failed to place order: %s", resp.get("retMsg"))
+            return None
+
+        return OrderReceipt.from_api(resp["result"])
+
+    async def load_positions(
+            self,
+            category: Category = Category.LINEAR,
+            symbol: Optional[str] = None,
+            max_retries: int = 3
+    ) -> list[ExchangePosition]:
+        """Получает открытые позиции аккаунта."""
+
+        params = {"category": category.value}
+
+        if symbol:
+            params["symbol"] = symbol
+        else:
+            params["settleCoin"] = "USDT"
+
+        resp = await self._fetch_with_retry(
+            partial(self.session.get_positions, **params),
+            "Failed to load positions",
+            max_retries,
+        )
+
+        return [ExchangePosition.from_api(item) for item in resp["result"].get("list", []) if Decimal(item["size"]) > 0]
+
+    async def load_open_orders(
+            self,
+            category: Category = Category.LINEAR,
+            symbol: Optional[str] = None,
+            order_id: Optional[str] = None,
+            order_link_id: Optional[str] = None,
+            max_retries: int = 3
+    ) -> list[TradeOrder]:
+        """Получает активные заявки."""
+
+        if order_id and order_link_id:
+            raise ValueError("Specify only one order identifier")
+
+        params = {"category": category.value}
+
+        if symbol:
+            params["symbol"] = symbol
+        if order_id:
+            params["orderId"] = order_id
+        if order_link_id:
+            params["orderLinkId"] = order_link_id
+
+        resp = await self._fetch_with_retry(
+            partial(self.session.get_open_orders, **params),
+            "Failed to load open orders",
+            max_retries
+        )
+
+        return [TradeOrder.from_api(item) for item in resp["result"].get("list", [])]
+
+    async def load_order_history(
+            self,
+            order_id: Optional[str] = None,
+            order_link_id: Optional[str] = None,
+            category: Category = Category.LINEAR,
+            max_retries: int = 3,
+    ) -> list[TradeOrder]:
+        """Ищет заявку в истории по её идентификатору."""
+
+        if bool(order_id) == bool(order_link_id):
+            raise ValueError("Specify exactly one order identifier")
+
+        params = {"category": category.value}
+
+        if order_id:
+            params["orderId"] = order_id
+        else:
+            params["orderLinkId"] = order_link_id
+
+        resp = await self._fetch_with_retry(
+            partial(self.session.get_order_history, **params),
+            "Failed to load order history",
+            max_retries,
+        )
+
+        return [TradeOrder.from_api(item) for item in resp["result"].get("list", [])]
+
+    async def load_executions(
+            self,
+            order_id: Optional[str] = None,
+            order_link_id: Optional[str] = None,
+            category: Category = Category.LINEAR,
+            max_retries: int = 3
+    ) -> list[TradeExecution]:
+        """Получает исполнения конкретной заявки."""
+
+        if bool(order_id) == bool(order_link_id):
+            raise ValueError("Specify exactly one order identifier")
+
+        params = {
+            "category": category.value,
+            "limit": 100
+        }
+
+        if order_id:
+            params["orderId"] = order_id
+        else:
+            params["orderLinkId"] = order_link_id
+
+        resp = await self._fetch_with_retry(
+            partial(self.session.get_executions, **params),
+            "Failed to load executions",
+            max_retries
+        )
+
+        return [TradeExecution.from_api(item) for item in resp["result"].get("list", [])]

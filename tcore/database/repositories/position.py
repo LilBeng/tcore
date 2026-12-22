@@ -24,7 +24,6 @@ class TradePositionRepository(object):
             side=model.side,
             position_idx=model.position_idx,
             status=model.status,
-            initial_qty=model.initial_qty,
             qty=model.qty,
             entry_price=model.entry_price,
             stop_loss=model.stop_loss,
@@ -50,7 +49,6 @@ class TradePositionRepository(object):
                     side=position.side,
                     position_idx=position.position_idx,
                     status=position.status,
-                    initial_qty=position.initial_qty,
                     qty=position.qty,
                     entry_price=position.entry_price,
                     stop_loss=position.stop_loss,
@@ -70,7 +68,7 @@ class TradePositionRepository(object):
 
             return result
 
-    async def get(self, position_id: int) -> TradePosition | None:
+    async def get(self, position_id: int) -> Optional[TradePosition]:
         async with self._session_factory() as session:
             model = await session.get(TradePositionDAO, position_id)
 
@@ -79,7 +77,7 @@ class TradePositionRepository(object):
 
             return self._to_entity(model) # noqa
 
-    async def get_active(self, account_id: Optional[int] = None) -> list[TradePosition]:
+    async def get_active_positions(self, account_id: Optional[int] = None) -> list[TradePosition]:
         active_statuses = (
             TradeStatus.OPENING,
             TradeStatus.OPEN,

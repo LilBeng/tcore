@@ -6,7 +6,7 @@ from sqlalchemy import func, select, case
 from tcore.database.models import KlineObjectDAO
 from tcore.database.repositories.base import BaseRepository
 from tcore.models.enums import MarketInterval
-from tcore.models.kline import Kline
+from tcore.models.market import Kline
 
 
 class KlineRepository(BaseRepository[KlineObjectDAO, Kline]):

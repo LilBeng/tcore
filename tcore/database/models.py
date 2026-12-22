@@ -7,7 +7,7 @@ from sqlalchemy.ext.asyncio import AsyncAttrs
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 from tcore.database.decorators import DecimalType, TimestampType
-from tcore.models.enums import Category, TradeSide, TradeStatus, PositionIdx, TradingMode
+from tcore.models.enums import Category, TradeStatus, PositionIdx, TradingMode, OrderSide
 
 
 class Base(AsyncAttrs, DeclarativeBase):
@@ -105,7 +105,7 @@ class TradePositionDAO(Base):
     account_id: Mapped[int] = mapped_column(ForeignKey("trade_accounts.id", ondelete="RESTRICT"), nullable=False)
     symbol: Mapped[str] = mapped_column(String(32), nullable=False)
     category: Mapped[Category] = mapped_column(Enum(Category), nullable=False)
-    side: Mapped[TradeSide] = mapped_column(Enum(TradeSide), nullable=False)
+    side: Mapped[OrderSide] = mapped_column(Enum(OrderSide), nullable=False)
     position_idx: Mapped[PositionIdx] = mapped_column(Enum(PositionIdx), nullable=False, default=PositionIdx.ONE_WAY)
     status: Mapped[TradeStatus] = mapped_column(Enum(TradeStatus), nullable=False, default=TradeStatus.OPENING)
 

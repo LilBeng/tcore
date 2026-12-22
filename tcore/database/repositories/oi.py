@@ -6,7 +6,7 @@ from sqlalchemy import func, select, case
 from tcore.database.models import OpenInterestObjectDAO
 from tcore.database.repositories.base import BaseRepository
 from tcore.models.enums import MarketInterval
-from tcore.models.oi import OpenInterest
+from tcore.models.market import OpenInterest
 
 
 class OpenInterestRepository(BaseRepository[OpenInterestObjectDAO, OpenInterest]):

@@ -13,16 +13,11 @@ from pybit.unified_trading import WebSocket
 from tcore.models.account import TradeAccount
 from tcore.models.coin import Coin, CoinSnapshot
 from tcore.models.config import EngineConfig
-from tcore.models.cvd import CVD
 from tcore.models.enums import EventType, EventCode, MarketInterval, DataType, TradingMode
-from tcore.models.funding import FundingRate
-from tcore.models.kline import Kline
-from tcore.models.oi import OpenInterest
+from tcore.models.market import CVD, OpenInterest, FundingRate, Ticker, Trade, Kline
 from tcore.models.state import PeriodState
-from tcore.models.tick import Ticker
-from tcore.models.trade import Trade
 from tcore.service.database import MarketDataService, TradeDataService
-from tcore.service.loader import HistoryDataLoader
+from tcore.service.loader import ByBitAPI
 from tcore.utils.session import Session
 from tcore.utils.strategy import BaseStrategy
 from tcore.utils.validator import CoinValidator
@@ -43,7 +38,9 @@ class TradingEngine(object):
 
         self._coins: dict[str, Coin] = {}
         self._states: dict[str, PeriodState] = {}
+
         self._accounts: dict[int, TradeAccount] = {}
+        self._account_connections: dict[int, ByBitAPI] = {}
 
         self._ws_connections: dict[WebSocket, set[str]] = defaultdict(set)
 
@@ -54,11 +51,9 @@ class TradingEngine(object):
             flush_interval=self._config.flush_interval
         )
 
-        self._trade_data_service = TradeDataService(
-            url=self._config.trading_url
-        )
+        self._trade_data_service = TradeDataService(self._config.trading_url)
 
-        self._history_data_loader = HistoryDataLoader(
+        self._api = ByBitAPI(
             Session(
                 pool_connections=self._config.pool_connections,
                 pool_maxsize=self._config.pool_maxsize,
@@ -152,11 +147,11 @@ class TradingEngine(object):
 
     def _open_trade(self, symbol: str) -> None:
         if coin := self._coins.get(symbol):
-            coin.is_trade = True
+            ...
 
     def _close_trade(self, symbol: str) -> None:
         if coin := self._coins.get(symbol):
-            coin.is_trade = False
+            ...
 
     def _create_state(self, symbol: str) -> PeriodState:
         if symbol in self._states:
@@ -333,10 +328,10 @@ class TradingEngine(object):
         if symbols:
             instruments, tickers = await asyncio.gather(
                 asyncio.gather(
-                    *(self._history_data_loader.load_instruments(self._config.category, symbol) for symbol in symbols)
+                    *(self._api.load_instruments(self._config.category, symbol) for symbol in symbols)
                 ),
                 asyncio.gather(
-                    *(self._history_data_loader.load_tickers(self._config.category, symbol) for symbol in symbols)
+                    *(self._api.load_tickers(self._config.category, symbol) for symbol in symbols)
                 )
             )
 
@@ -345,8 +340,8 @@ class TradingEngine(object):
 
         else:
             instruments, tickers = await asyncio.gather(
-                self._history_data_loader.load_instruments(self._config.category),
-                self._history_data_loader.load_tickers(self._config.category)
+                self._api.load_instruments(self._config.category),
+                self._api.load_tickers(self._config.category)
             )
 
         instruments = {instrument.symbol: instrument for instrument in instruments}
@@ -366,12 +361,12 @@ class TradingEngine(object):
     async def _update_instruments(self, symbols: Optional[list] = None) -> None:
         if symbols:
             instruments = await asyncio.gather(
-                *[self._history_data_loader.load_instruments(self._config.category, symbol) for symbol in symbols]
+                *[self._api.load_instruments(self._config.category, symbol) for symbol in symbols]
             )
 
             instruments = [instrument for batch in instruments for instrument in batch]
         else:
-            instruments = await self._history_data_loader.load_instruments(self._config.category)
+            instruments = await self._api.load_instruments(self._config.category)
 
         # Удаления монет, которых больше нет на бирже
         actual_symbols = set([instrument.symbol for instrument in instruments])
@@ -388,7 +383,7 @@ class TradingEngine(object):
                 coin.update_instrument(instrument)
             else:
                 # Если новый инструмент - добавляем монету
-                tickers = await self._history_data_loader.load_tickers(self._config.category, instrument.symbol)
+                tickers = await self._api.load_tickers(self._config.category, instrument.symbol)
                 if tickers:
                     self._coins[instrument.symbol] = Coin(instrument, *tickers, max_len=self._config.memory_length)
 
@@ -917,7 +912,7 @@ class TradingEngine(object):
                     else:
                         tasks = {}
                         if DataType.KLINE in downloads:
-                            tasks[DataType.KLINE] = self._history_data_loader.load_klines(
+                            tasks[DataType.KLINE] = self._api.load_klines(
                                 symbol,
                                 self._config.interval.kline_interval,
                                 downloads.get(DataType.KLINE)
@@ -925,7 +920,7 @@ class TradingEngine(object):
 
                         if DataType.OPEN_INTEREST in downloads:
                             if self._config.interval.oi_interval:
-                                tasks[DataType.KLINE] = self._history_data_loader.load_open_interest(
+                                tasks[DataType.KLINE] = self._api.load_open_interest(
                                     symbol,
                                     self._config.interval.oi_interval,
                                     downloads.get(DataType.KLINE)

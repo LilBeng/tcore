@@ -5,12 +5,13 @@ from decimal import Decimal
 from typing import Optional
 
 from tcore.models.cvd import CVD
-from tcore.models.enums import OrderSide
 from tcore.models.funding import FundingRate
 from tcore.models.kline import Kline
 from tcore.models.oi import OpenInterest
 from tcore.models.tick import Ticker
 from tcore.models.trade import Trade
+
+from tcore.models.enums import OrderSide
 
 _logger = logging.getLogger(__name__)
 

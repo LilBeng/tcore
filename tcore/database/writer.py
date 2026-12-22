@@ -10,10 +10,7 @@ from tcore.database.repositories import (
     KlineRepository,
     OpenInterestRepository
 )
-from tcore.models.cvd import CVD
-from tcore.models.funding import FundingRate
-from tcore.models.kline import Kline
-from tcore.models.oi import OpenInterest
+from tcore.models.market import Kline, OpenInterest, FundingRate, CVD
 
 logger = logging.getLogger(__name__)
 

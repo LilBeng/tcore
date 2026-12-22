@@ -63,7 +63,7 @@ class TradeDataService(object):
         return await self.database.positions.get_positions(account_id)
 
     async def get_active_positions(self, account_id: Optional[int] = None) -> list[TradePosition]:
-        return await self.database.positions.get_active(account_id)
+        return await self.database.positions.get_active_positions(account_id)
 
     async def get_active_position(
             self,

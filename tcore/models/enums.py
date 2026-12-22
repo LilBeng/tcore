@@ -42,8 +42,8 @@ class OIInterval(str, Enum):
 
 
 class OrderSide(str, Enum):
-    BUY = "Buy"  # Мейкер купил (Тейкер продал)
-    SELL = "Sell"  # Мейкер продал (Тейкер купил)
+    BUY = "Buy"  # Мейкер купил (Тейкер продал) LONG
+    SELL = "Sell"  # Мейкер продал (Тейкер купил) SHORT
 
 
 class TradingMode(str, Enum):
@@ -58,11 +58,6 @@ class TradeStatus(int, Enum):
     CLOSING = 2  # Закрывается
     CLOSED = 3  # Закрыта
     UNKNOWN = 4  # Не определена
-
-
-class TradeSide(int, Enum):
-    LONG = 0
-    SHORT = 1
 
 
 class PositionIdx(int, Enum):

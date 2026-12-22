@@ -3,11 +3,8 @@ from datetime import datetime
 from decimal import Decimal
 from typing import Iterable, TypeVar
 
-from tcore.models.cvd import CVD
 from tcore.models.enums import MarketInterval
-from tcore.models.funding import FundingRate
-from tcore.models.kline import Kline
-from tcore.models.oi import OpenInterest
+from tcore.models.market import Kline, CVD, OpenInterest, FundingRate
 
 T = TypeVar("T")
 

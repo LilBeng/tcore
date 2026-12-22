@@ -10,7 +10,8 @@ class Session(HTTP):
             pool_maxsize: int,
             max_retries: int,
             backoff_factor: float,
-            **args) -> None:
+            **args
+    ) -> None:
         super().__init__(**args)
 
         adapter = HTTPAdapter(
