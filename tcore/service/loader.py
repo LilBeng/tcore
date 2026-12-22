@@ -9,9 +9,11 @@ from pybit.unified_trading import HTTP
 
 from tcore.models.enums import KlineInterval, Category, InstrumentStatus, OIInterval, OrderSide, PositionIdx
 from tcore.models.market import Instrument, Ticker, Kline, OpenInterest, FundingRate, TradeHistory
-from tcore.models.trading import OrderReceipt, ExchangePosition, TradeOrder, TradeExecution
+from tcore.models.trading import OrderReceipt, ExchangePosition, TradeOrder, TradeExecution, WalletBalance
 
 logger = logging.getLogger(__name__)
+
+_coin = "USDT"
 
 
 class ByBitAPI(object):
@@ -25,13 +27,12 @@ class ByBitAPI(object):
                 resp = await asyncio.to_thread(fetch_func)
                 if resp['retCode'] != 0:
                     logger.error(resp.get('retMsg', 'Unknown API error'))
-
-                return resp
+                    raise
 
             except (ValueError, Exception) as e:
                 if attempt == max_retries:
                     logger.error(f"{error_msg} after {max_retries} attempts: {e}")
-                    return {}
+                    raise
 
                 delay = 2 ** attempt
                 logger.warning(
@@ -292,8 +293,6 @@ class ByBitAPI(object):
             category: Category = Category.LINEAR,
             reduce_only: bool = False,
     ) -> Optional[OrderReceipt]:
-        """Отправляет рыночную заявку без автоматического повтора."""
-
         if qty <= 0:
             raise ValueError("Order quantity must be greater than zero")
 
@@ -327,14 +326,12 @@ class ByBitAPI(object):
             symbol: Optional[str] = None,
             max_retries: int = 3
     ) -> list[ExchangePosition]:
-        """Получает открытые позиции аккаунта."""
-
         params = {"category": category.value}
 
         if symbol:
             params["symbol"] = symbol
         else:
-            params["settleCoin"] = "USDT"
+            params["settleCoin"] = _coin
 
         resp = await self._fetch_with_retry(
             partial(self.session.get_positions, **params),
@@ -408,8 +405,6 @@ class ByBitAPI(object):
             category: Category = Category.LINEAR,
             max_retries: int = 3
     ) -> list[TradeExecution]:
-        """Получает исполнения конкретной заявки."""
-
         if bool(order_id) == bool(order_link_id):
             raise ValueError("Specify exactly one order identifier")
 
@@ -430,3 +425,21 @@ class ByBitAPI(object):
         )
 
         return [TradeExecution.from_api(item) for item in resp["result"].get("list", [])]
+
+    async def load_wallet_balance(self, max_retries: int = 3) -> WalletBalance:
+        resp = await self._fetch_with_retry(
+            partial(
+                self.session.get_wallet_balance,
+                accountType="UNIFIED",
+                coin=_coin
+            ),
+            "Failed to load wallet balance",
+            max_retries
+        )
+
+        accounts = resp["result"].get("list", [])
+
+        if not accounts:
+            raise ValueError("Wallet balance is empty")
+
+        return WalletBalance.from_api(accounts[0])

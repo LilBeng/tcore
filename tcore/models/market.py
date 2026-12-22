@@ -59,7 +59,6 @@ class TradeHistory:
         return self.price * self.size
 
 
-
 @dataclass(slots=True)
 class Ticker:
     timestamp: datetime  # Current time
@@ -209,8 +208,8 @@ class Instrument:
                 tick_size=Decimal(data["priceFilter"]["tickSize"])
             ),
             funding_interval=int(data.get("fundingInterval", 480)),
-            upper_funding_rate=Decimal(data["upperFundingRate"]),
-            lower_funding_rate=Decimal(data["lowerFundingRate"]),
+            upper_funding_rate=Decimal(data["upperFundingRate"] or "0"),
+            lower_funding_rate=Decimal(data["lowerFundingRate"] or "0"),
             risk_parameters=RiskParameters(
                 ratio_x=Decimal(data["riskParameters"]["priceLimitRatioX"]),
                 ratio_y=Decimal(data["riskParameters"]["priceLimitRatioY"])

@@ -113,3 +113,18 @@ class TradeExecution:
             fee=Decimal(data["execFee"]),
             timestamp=datetime.fromtimestamp(int(data["execTime"]) / 1000, timezone.utc)
         )
+
+
+@dataclass(slots=True)
+class WalletBalance:
+    total_equity: Decimal
+    wallet_balance: Decimal
+    available_balance: Decimal
+
+    @classmethod
+    def from_api(cls, data: dict) -> "WalletBalance":
+        return cls(
+            total_equity=Decimal(data["totalEquity"]),
+            wallet_balance=Decimal(data["totalWalletBalance"]),
+            available_balance=Decimal(data.get("totalAvailableBalance") or "0"),
+        )

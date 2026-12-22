@@ -4,14 +4,9 @@ from datetime import datetime
 from operator import attrgetter
 from typing import Union, TypeAlias, Self, Optional
 
-from tcore.models.cvd import CVD
-from tcore.models.funding import FundingRate
-from tcore.models.instrument import Instrument
-from tcore.models.kline import Kline
-from tcore.models.oi import OpenInterest
-from tcore.models.tick import Ticker
 
 from tcore.models.enums import DataType, MarketInterval
+from tcore.models.market import Kline, OpenInterest, FundingRate, CVD, Instrument, Ticker
 from tcore.utils.aggregator import DataAggregator
 
 Data: TypeAlias = Union[Kline, OpenInterest, FundingRate, CVD]
