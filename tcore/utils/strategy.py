@@ -7,7 +7,7 @@ from functools import partial
 from typing import DefaultDict
 
 from tcore.models.coin import CoinSnapshot
-from tcore.models.enums import MarketInterval, DataType, EventCode, ValueType
+from tcore.models.enums import MarketInterval, DataType, EventCode, ValueType, OrderSide, PositionIdx
 from tcore.utils.indicator import sma
 
 
@@ -22,10 +22,23 @@ class StrategyData:
 
 
 class BaseStrategy(ABC):
-    def __init__(self, interval: MarketInterval, downloads: dict[DataType, int]) -> None:
+    def __init__(
+            self,
+            interval: MarketInterval,
+            side: OrderSide,
+            stop_loss_percent: float,
+            take_profit_percent: float,
+            downloads: dict[DataType, int],
+            position_idx: PositionIdx = PositionIdx.ONE_WAY
+    ) -> None:
         self._interval = interval
+        self._side = side
+        self._stop_loss_percent = stop_loss_percent
+        self._take_profit_percent = take_profit_percent
 
         self._downloads = downloads
+
+        self._position_ids = position_idx
 
     @classmethod
     def name(cls) -> str:
@@ -36,8 +49,24 @@ class BaseStrategy(ABC):
         return self._interval
 
     @property
+    def side(self) -> OrderSide:
+        return self._side
+
+    @property
+    def stop_loss_percent(self) -> float:
+        return self._stop_loss_percent
+
+    @property
+    def take_profit_percent(self) -> float:
+        return self._take_profit_percent
+
+    @property
     def downloads(self) -> dict[DataType, int]:
         return self._downloads
+
+    @property
+    def position_idx(self) -> PositionIdx:
+        return self._position_ids
 
     @staticmethod
     def get_period(timestamp: datetime, interval: MarketInterval) -> tuple[datetime, datetime]:
@@ -129,8 +158,16 @@ class BaseStrategy(ABC):
 
 
 class Strategy(BaseStrategy):
-    def __init__(self, interval: MarketInterval, downloads: dict[DataType, int]) -> None:
-        super().__init__(interval, downloads)
+    def __init__(
+            self,
+            interval: MarketInterval,
+            side: OrderSide,
+            stop_loss_percent: float,
+            take_profit_percent: float,
+            downloads: dict[DataType, int],
+            position_ids: PositionIdx = PositionIdx.ONE_WAY
+    ) -> None:
+        super().__init__(interval, side, stop_loss_percent, take_profit_percent, downloads, position_ids)
 
         self._tracking: set[str] = set()
 

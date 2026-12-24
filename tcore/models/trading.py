@@ -31,6 +31,9 @@ class ExchangePosition:
     mark_price: Optional[Decimal]           # Mark Price
     unrealized_pnl: Optional[Decimal]       # Нереализованный PnL
 
+    stop_loss: Optional[Decimal]            # Цена Stop Loss
+    take_profit: Optional[Decimal]          # Цена Take Profit
+
     updated_at: datetime                    # Время последнего обновления
 
     @classmethod
@@ -38,12 +41,14 @@ class ExchangePosition:
         return cls(
             symbol=data["symbol"],
             category=Category(data["category"]),
-            side=OrderSide(data.get("side")),
+            side=OrderSide(data["side"]) if data.get("side") else None,
             position_idx=PositionIdx(int(data["positionIdx"])),
             qty=Decimal(data["size"]),
             entry_price=Decimal(data["avgPrice"]) if data.get("avgPrice") else None,
             mark_price=Decimal(data["markPrice"]) if data.get("markPrice") else None,
             unrealized_pnl=Decimal(data["unrealisedPnl"]) if data.get("unrealisedPnl") else None,
+            stop_loss=Decimal(data["stopLoss"]) if data.get("stopLoss") else None,
+            take_profit=Decimal(data["takeProfit"]) if data.get("takeProfit") else None,
             updated_at=datetime.fromtimestamp(int(data["updatedTime"]) / 1000, timezone.utc)
         )
 

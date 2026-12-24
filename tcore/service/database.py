@@ -73,5 +73,5 @@ class TradeDataService(object):
     ) -> Optional[TradePosition]:
         return await self.database.positions.get_active_position(account_id, symbol, position_idx)
 
-    async def update_position(self, position_id: int, **values: Any) -> TradePosition:
+    async def update_position(self, position_id: str, **values: Any) -> TradePosition:
         return await self.database.positions.update(position_id, **values)

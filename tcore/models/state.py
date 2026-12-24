@@ -4,7 +4,6 @@ from datetime import datetime
 from decimal import Decimal
 from typing import Optional
 
-
 from tcore.models.enums import OrderSide
 from tcore.models.market import Kline, Ticker, Trade, CVD, FundingRate, OpenInterest
 

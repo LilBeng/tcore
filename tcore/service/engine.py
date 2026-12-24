@@ -1,10 +1,11 @@
 import asyncio
 import logging
 import time
+import uuid
 from collections import defaultdict
 from concurrent.futures.thread import ThreadPoolExecutor
 from datetime import datetime, timezone, timedelta
-from decimal import Decimal
+from decimal import Decimal, ROUND_DOWN, ROUND_UP
 from typing import Optional, Any
 
 from blinker import Signal
@@ -13,11 +14,13 @@ from pybit.unified_trading import WebSocket
 from tcore.models.account import TradeAccount
 from tcore.models.coin import Coin, CoinSnapshot
 from tcore.models.config import EngineConfig
-from tcore.models.enums import EventType, EventCode, MarketInterval, DataType, TradingMode
-from tcore.models.market import CVD, OpenInterest, FundingRate, Ticker, Trade, Kline
+from tcore.models.enums import EventType, EventCode, MarketInterval, DataType, TradingMode, OrderSide, TradeStatus
+from tcore.models.market import Ticker, Trade, Kline
+from tcore.models.position import TradePosition
 from tcore.models.state import PeriodState
+from tcore.service.api import ByBitAPI
 from tcore.service.database import MarketDataService, TradeDataService
-from tcore.service.loader import ByBitAPI
+from tcore.utils.indicator import calculate_stop_loss_take_profit, calculate_qty
 from tcore.utils.session import Session
 from tcore.utils.strategy import BaseStrategy
 from tcore.utils.validator import CoinValidator
@@ -26,7 +29,7 @@ logger = logging.getLogger(__name__)
 
 
 class TradingEngine(object):
-    event = Signal("sender: str, event: EventCode, data: StrategyData")
+    event = Signal("sender: str, event: EventCode, position: TradePosition")
 
     def __init__(self, config: EngineConfig, coin_validator: CoinValidator, strategies: list[BaseStrategy]) -> None:
         self._config = config
@@ -145,14 +148,6 @@ class TradingEngine(object):
         except RuntimeError:
             pass
 
-    def _open_trade(self, symbol: str) -> None:
-        if coin := self._coins.get(symbol):
-            ...
-
-    def _close_trade(self, symbol: str) -> None:
-        if coin := self._coins.get(symbol):
-            ...
-
     def _create_state(self, symbol: str) -> PeriodState:
         if symbol in self._states:
             logger.warning(f"State for {symbol} already exists")
@@ -181,6 +176,9 @@ class TradingEngine(object):
                 if cvd := state.cvd:
                     coin.add_cvd(cvd)
 
+                if ticker := state.ticker:
+                    coin.update_ticker(ticker)
+
     def _close_period(self, symbol: str) -> None:
         state = self._states.get(symbol)
         if state is None:
@@ -194,17 +192,11 @@ class TradingEngine(object):
         if open_interest := state.open_interest:
             self._market_service.writer.add(symbol, open_interest)
 
-            self._store_open_interest(symbol, open_interest)
-
         if funding_rate := state.funding_rate:
             self._market_service.writer.add(symbol, funding_rate)
 
-            self._store_funding_rate(symbol, funding_rate)
-
         if cvd := state.cvd:
             self._market_service.writer.add(symbol, cvd)
-
-            self._store_cvd(symbol, cvd)
 
         new_open_timestamp = state.close_timestamp
         new_close_timestamp = new_open_timestamp + timedelta(minutes=self._config.interval.value)
@@ -215,26 +207,295 @@ class TradingEngine(object):
             if coin.is_actual:
                 self._enqueue(self._snapshot_queue, CoinSnapshot.from_coin(coin))
 
-    def _store_cvd(self, symbol: str, cvd: CVD) -> None:
-        self._market_service.writer.add(symbol, cvd)
+    def _create_connection(self, symbols: list[str]) -> WebSocket:
+        ws = WebSocket(
+            testnet=self._config.trading_mode == TradingMode.TESTNET,
+            demo=self._config.trading_mode == TradingMode.DEMO,
+            channel_type=self._config.category.value
+        )
 
-        if coin := self._coins.get(symbol):
-            if coin.is_actual:
-                coin.add_cvd(cvd)
+        ws.subscribe(
+            f"kline.{self._config.interval.value}.{{symbol}}",
+            self.handle_kline,
+            symbols
+        )
 
-    def _store_open_interest(self, symbol: str, open_interest: OpenInterest) -> None:
-        self._market_service.writer.add(symbol, open_interest)
+        ws.subscribe(
+            "publicTrade.{symbol}",
+            self.handle_trade,
+            symbols
+        )
 
-        if coin := self._coins.get(symbol):
-            if coin.is_actual:
-                coin.add_open_interest(open_interest)
+        ws.subscribe(
+            "tickers.{symbol}",
+            self.handle_ticker,
+            symbols
+        )
 
-    def _store_funding_rate(self, symbol: str, funding_rate: FundingRate) -> None:
-        self._market_service.writer.add(symbol, funding_rate)
+        return ws
 
-        if coin := self._coins.get(symbol):
-            if coin.is_actual:
-                coin.add_funding_rate(funding_rate)
+    def _process_trade(self, msg: dict) -> None:
+        topic = msg.get("topic", "")
+        symbol = topic.removeprefix("publicTrade.")
+
+        if symbol not in self._coins:
+            return None
+
+        data = msg.get("data")
+        if not data:
+            return None
+
+        state = self._states.get(symbol)
+        if not state:
+            state = self._create_state(symbol)
+
+        for trade in data:
+            state.trades.append(Trade.from_api(trade))
+
+    def _process_ticker(self, msg: dict) -> None:
+        topic = msg.get("topic", "")
+        symbol = topic.removeprefix("tickers.")
+
+        if symbol not in self._coins:
+            return None
+
+        data = msg.get("data")
+        if not data:
+            return None
+
+        ticker = Ticker.from_api(data, datetime.fromtimestamp(int(msg.get("ts")) / 1000, timezone.utc))
+
+        state = self._states.get(symbol)
+        if not state:
+            state = self._create_state(symbol)
+
+        state.set_ticker(ticker)
+
+    def _process_kline(self, msg: dict) -> None:
+        topic = msg.get("topic", "")
+
+        parts = topic.split(".")
+        if len(parts) < 3:
+            return None
+
+        symbol = parts[-1]
+        if symbol not in self._coins:
+            return None
+
+        data_list = msg.get("data")
+        if not data_list:
+            return None
+
+        data = data_list[0]
+
+        kline = Kline(
+            timestamp=datetime.fromtimestamp(int(data.get("start")) / 1000, timezone.utc),
+            open=Decimal(data.get("open")),
+            high=Decimal(data.get("high")),
+            low=Decimal(data.get("low")),
+            close=Decimal(data.get("close")),
+            volume=Decimal(data.get("volume")),
+            turnover=Decimal(data.get("turnover"))
+        )
+
+        state = self._states.get(symbol)
+        if not state:
+            state = self._create_state(symbol)
+
+        state.set_kline(kline)
+
+        self._update_data(symbol)
+
+        if data.get("confirm"):
+            self._close_period(symbol)
+
+    async def _open_trade(self, strategy: BaseStrategy, symbol: str) -> None:
+        coin = self._coins.get(symbol)
+
+        if coin is None or not coin.is_actual:
+            return None
+
+        # Проверяем рыночную цену.
+        last_price = coin.ticker.last_price
+
+        if last_price <= 0:
+            logger.warning("[%s] Invalid market price: %s", symbol, last_price)
+            return None
+
+        # Получаем параметры стратегии.
+        side = strategy.side
+        sl_percent = Decimal(str(strategy.stop_loss_percent))
+        tp_percent = Decimal(str(strategy.take_profit_percent))
+
+        if sl_percent <= 0 or tp_percent <= 0:
+            logger.error("[%s] Invalid SL/TP percentages", symbol)
+            return None
+
+        # Получаем параметры инструмента.
+        tick_size = coin.instrument.price_filter.tick_size
+
+        if tick_size <= 0:
+            logger.error("[%s] Invalid tick_size: %s", symbol, tick_size)
+            return None
+
+        # Предварительная цена входа.
+        expected_entry_price = last_price
+
+        # Рассчитываем SL и TP.
+        levels = calculate_stop_loss_take_profit(
+            side=side,
+            entry_price=expected_entry_price,
+            stop_loss_percent=sl_percent,
+            take_profit_percent=tp_percent
+        )
+
+        if levels is None:
+            logger.error("[%s] Failed to calculate SL/TP", symbol)
+            return None
+
+        stop_loss, take_profit = levels
+
+        # Округляем цены по tick_size.
+        if side == OrderSide.BUY:
+            stop_loss = (stop_loss / tick_size).to_integral_value(rounding=ROUND_DOWN) * tick_size
+            take_profit = (take_profit / tick_size).to_integral_value(rounding=ROUND_UP) * tick_size
+
+            valid_levels = stop_loss < expected_entry_price < take_profit
+
+        elif side == OrderSide.SELL:
+            stop_loss = (stop_loss / tick_size).to_integral_value(rounding=ROUND_UP) * tick_size
+            take_profit = (take_profit / tick_size).to_integral_value(rounding=ROUND_DOWN) * tick_size
+
+            valid_levels = take_profit < expected_entry_price < stop_loss
+
+        else:
+            logger.error("[%s] Unsupported order side: %s", symbol, side)
+            return None
+
+        if not valid_levels:
+            logger.error("[%s] Invalid SL/TP levels after rounding", symbol)
+            return None
+
+        # Обрабатываем все активные торговые аккаунты.
+        for account_id, account in self._accounts.items():
+
+            if not account.is_active:
+                continue
+
+            api = self._account_connections.get(account_id)
+            if api is None:
+                logger.warning("[%s] API connection not found: account=%s", symbol, account_id)
+                continue
+
+            # Проверяем количество активных позиций.
+            active_positions = await self._trade_data_service.get_active_positions(account_id=account_id)
+            if len(active_positions) >= account.max_open_positions:
+                continue
+
+            # Не допускаем повторного открытия позиции.
+            active_position = await self._trade_data_service.get_active_position(
+                account_id=account_id,
+                symbol=symbol,
+                position_idx=strategy.position_idx
+            )
+
+            if active_position is not None:
+                continue
+
+            # Получаем баланс аккаунта.
+            balance = await api.load_wallet_balance()
+            if balance is None or balance.total_equity <= 0:
+                logger.warning("[%s] Invalid account balance: account=%s", symbol, account_id)
+                continue
+
+            # Рассчитываем количество.
+            qty = calculate_qty(
+                account=account,
+                instrument=coin.instrument,
+                balance=balance,
+                side=side,
+                entry_price=expected_entry_price,
+                stop_loss=stop_loss,
+            )
+
+            if qty is None or qty <= 0:
+                logger.info("[%s] Position quantity is too small: account=%s", symbol, account_id)
+                continue
+
+            # Генерируем единый ID позиции и заявки Bybit.
+            position_id = uuid.uuid4().hex
+
+            # Сначала сохраняем позицию в БД.
+            position = TradePosition(
+                id=position_id,
+                account_id=account_id,
+                symbol=symbol,
+                category=self._config.category,
+                side=side,
+                position_idx=strategy.position_idx,
+                status=TradeStatus.OPENING,
+                stop_loss=stop_loss,
+                take_profit=take_profit,
+                qty=qty
+            )
+
+            try:
+                await self._trade_data_service.add_position(position)
+
+            except Exception: # noqa
+                logger.exception("[%s] Failed to create position: account=%s", symbol, account_id,)
+                continue
+
+            logger.info(
+                "[%s] Sending market order: side=%s qty=%s "
+                "expected_price=%s SL=%s TP=%s account=%s",
+                symbol,
+                side.value,
+                qty,
+                expected_entry_price,
+                stop_loss,
+                take_profit,
+                account_id
+            )
+
+            # Отправляем рыночную заявку с SL/TP.
+            try:
+                receipt = await api.place_market_order(
+                    symbol=symbol,
+                    side=side,
+                    qty=qty,
+                    position_idx=strategy.position_idx,
+                    order_link_id=position_id,
+                    category=self._config.category,
+                    reduce_only=False,
+                    stop_loss=stop_loss,
+                    take_profit=take_profit,
+                )
+
+            except Exception: # noqa
+                logger.exception("[%s] Market order submission failed: account=%s", symbol, account_id)
+
+                await self._trade_data_service.update_position(position_id, status=TradeStatus.UNKNOWN)
+                continue
+
+            if receipt is None:
+                logger.error(
+                    "[%s] Market order result is unknown: link_id=%s account=%s",
+                    symbol,
+                    position_id,
+                    account_id
+                )
+
+                await self._trade_data_service.update_position(position_id, status=TradeStatus.UNKNOWN)
+                continue
+
+            logger.info(
+                "[%s] Market order submitted: order_id=%s link_id=%s account=%s",
+                symbol,
+                receipt.order_id,
+                position_id,
+                account_id
+            )
 
     async def _worker_market_data(self) -> None:
         logger.info("Market values worker started")
@@ -310,17 +571,77 @@ class TradingEngine(object):
                 for strategy, snapshot, event in results:
                     logger.info(f"[{snapshot.symbol}] Event: {event.name}")
 
-                    if event == EventCode.ENTRY:
-                        self._open_trade(snapshot.symbol)
-
-                    if event == EventCode.CLOSE:
-                        self._close_trade(snapshot.symbol)
+                    if event == EventCode.OPEN:
+                        await self._open_trade(strategy, snapshot.symbol)
 
             except Exception as exception:
                 logger.exception(f"Strategy execution error: {exception}")
 
             finally:
                 self._snapshot_queue.task_done()
+
+    async def _worker_monitor_connections(self) -> None:
+        logger.info("WebSocket watchdog started")
+
+        while self._running:
+            try:
+                async with self._connection_lock:
+                    connections = list(self._ws_connections)
+
+                for ws in connections:
+
+                    async with self._connection_lock:
+                        ws_lock = self._ws_locks.get(ws)
+
+                    if ws_lock is None:
+                        continue
+
+                    async with ws_lock:
+
+                        async with self._connection_lock:
+                            if not self._running or ws not in self._ws_connections:
+                                continue
+
+                        try:
+                            connected = await asyncio.to_thread(ws.is_connected)
+                        except Exception: # noqa
+                            logger.exception("WebSocket connection check failed")
+                            connected = False
+
+                        now = time.monotonic()
+
+                        async with self._connection_lock:
+                            if not self._running or ws not in self._ws_connections:
+                                continue
+
+                            if connected:
+                                self._ws_down_since.pop(ws, None)
+                                self._ws_retry_after.pop(ws, None)
+                                continue
+
+                            down_since = self._ws_down_since.setdefault(ws, now)
+                            disconnected_for = now - down_since
+
+                            if disconnected_for < self._config.ws_reconnect_timeout:
+                                continue
+
+                            retry_after = self._ws_retry_after.get(ws, 0)
+
+                            if now < retry_after:
+                                continue
+
+                    await self._reconnect_websocket(ws)
+
+                await asyncio.sleep(self._config.ws_monitor_interval)
+
+            except asyncio.CancelledError:
+                raise
+
+            except Exception: # noqa
+                logger.exception("WebSocket watchdog error")
+                await asyncio.sleep(self._config.ws_monitor_interval)
+
+        logger.info("WebSocket watchdog stopped")
 
     async def _get_coins(self, symbols: Optional[list] = None) -> dict[str, Coin]:
         coins = {}
@@ -430,69 +751,6 @@ class TradingEngine(object):
 
         logger.info("All instruments updated")
 
-    async def _worker_monitor_connections(self) -> None:
-        logger.info("WebSocket watchdog started")
-
-        while self._running:
-            try:
-                async with self._connection_lock:
-                    connections = list(self._ws_connections)
-
-                for ws in connections:
-
-                    async with self._connection_lock:
-                        ws_lock = self._ws_locks.get(ws)
-
-                    if ws_lock is None:
-                        continue
-
-                    async with ws_lock:
-
-                        async with self._connection_lock:
-                            if not self._running or ws not in self._ws_connections:
-                                continue
-
-                        try:
-                            connected = await asyncio.to_thread(ws.is_connected)
-                        except Exception: # noqa
-                            logger.exception("WebSocket connection check failed")
-                            connected = False
-
-                        now = time.monotonic()
-
-                        async with self._connection_lock:
-                            if not self._running or ws not in self._ws_connections:
-                                continue
-
-                            if connected:
-                                self._ws_down_since.pop(ws, None)
-                                self._ws_retry_after.pop(ws, None)
-                                continue
-
-                            down_since = self._ws_down_since.setdefault(ws, now)
-                            disconnected_for = now - down_since
-
-                            if disconnected_for < self._config.ws_reconnect_timeout:
-                                continue
-
-                            retry_after = self._ws_retry_after.get(ws, 0)
-
-                            if now < retry_after:
-                                continue
-
-                    await self._reconnect_websocket(ws)
-
-                await asyncio.sleep(self._config.ws_monitor_interval)
-
-            except asyncio.CancelledError:
-                raise
-
-            except Exception: # noqa
-                logger.exception("WebSocket watchdog error")
-                await asyncio.sleep(self._config.ws_monitor_interval)
-
-        logger.info("WebSocket watchdog stopped")
-
     async def _reconnect_websocket(self, ws: WebSocket) -> None:
 
         async with self._connection_lock:
@@ -571,108 +829,6 @@ class TradingEngine(object):
                         self._ws_retry_after[ws] = time.monotonic() + self._config.ws_retry_delay
 
                 logger.exception("WebSocket recovery failed: symbols=%s", sorted(symbols))
-
-    def _create_connection(self, symbols: list[str]) -> WebSocket:
-        ws = WebSocket(
-            testnet=self._config.trading_mode == TradingMode.TESTNET,
-            demo=self._config.trading_mode == TradingMode.DEMO,
-            channel_type=self._config.category.value
-        )
-
-        ws.subscribe(
-            f"kline.{self._config.interval.value}.{{symbol}}",
-            self.handle_kline,
-            symbols
-        )
-
-        ws.subscribe(
-            "publicTrade.{symbol}",
-            self.handle_trade,
-            symbols
-        )
-
-        ws.subscribe(
-            "tickers.{symbol}",
-            self.handle_ticker,
-            symbols
-        )
-
-        return ws
-
-    def _process_trade(self, msg: dict) -> None:
-        topic = msg.get("topic", "")
-        symbol = topic.removeprefix("publicTrade.")
-
-        if symbol not in self._coins:
-            return None
-
-        data = msg.get("data")
-        if not data:
-            return None
-
-        state = self._states.get(symbol)
-        if not state:
-            state = self._create_state(symbol)
-
-        for trade in data:
-            state.trades.append(Trade.from_api(trade))
-
-    def _process_ticker(self, msg: dict) -> None:
-        topic = msg.get("topic", "")
-        symbol = topic.removeprefix("tickers.")
-
-        if symbol not in self._coins:
-            return None
-
-        data = msg.get("data")
-        if not data:
-            return None
-
-        ticker = Ticker.from_api(data, datetime.fromtimestamp(int(msg.get("ts")) / 1000, timezone.utc))
-
-        state = self._states.get(symbol)
-        if not state:
-            state = self._create_state(symbol)
-
-        state.set_ticker(ticker)
-
-    def _process_kline(self, msg: dict) -> None:
-        topic = msg.get("topic", "")
-
-        parts = topic.split(".")
-        if len(parts) < 3:
-            return None
-
-        symbol = parts[-1]
-        if symbol not in self._coins:
-            return None
-
-        data_list = msg.get("data")
-        if not data_list:
-            return None
-
-        data = data_list[0]
-
-        kline = Kline(
-            timestamp=datetime.fromtimestamp(int(data.get("start")) / 1000, timezone.utc),
-            open=Decimal(data.get("open")),
-            high=Decimal(data.get("high")),
-            low=Decimal(data.get("low")),
-            close=Decimal(data.get("close")),
-            volume=Decimal(data.get("volume")),
-            turnover=Decimal(data.get("turnover"))
-        )
-
-        state = self._states.get(symbol)
-        if not state:
-            state = self._create_state(symbol)
-
-        state.set_kline(kline)
-
-        self._update_data(symbol)
-
-        if data.get("confirm"):
-            self._close_period(symbol)
 
     def handle_trade(self, msg: dict) -> None:
         self._enqueue(self._market_queue, EventType.TRADE, msg)

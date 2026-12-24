@@ -1,11 +1,14 @@
-from decimal import Decimal
+from decimal import Decimal, ROUND_DOWN
 from math import sqrt
 from typing import Optional
 
-from tcore.models.market import Kline
+from tcore.models.account import TradeAccount
+from tcore.models.enums import OrderSide
+from tcore.models.market import Kline, Instrument
+from tcore.models.trading import WalletBalance
 
 
-def sma(values: list[Decimal], period: int) -> list[Decimal]:
+def calculate_sma(values: list[Decimal], period: int) -> list[Decimal]:
     if period <= 0:
         raise ValueError(f"period must be positive, got {period}")
 
@@ -25,7 +28,7 @@ def sma(values: list[Decimal], period: int) -> list[Decimal]:
     return result
 
 
-def ema(values: list[Decimal], period: int) -> Optional[Decimal]:
+def calculate_ema(values: list[Decimal], period: int) -> Optional[Decimal]:
     if len(values) < period:
         return None
 
@@ -38,7 +41,7 @@ def ema(values: list[Decimal], period: int) -> Optional[Decimal]:
     return result
 
 
-def rsi(values: list[Decimal], period: int = 14) -> Optional[Decimal]:
+def calculate_rsi(values: list[Decimal], period: int = 14) -> Optional[Decimal]:
     if len(values) < period + 1:
         return None
 
@@ -62,7 +65,7 @@ def rsi(values: list[Decimal], period: int = 14) -> Optional[Decimal]:
     return Decimal(100) - Decimal(100) / (Decimal(1) + rs)
 
 
-def macd(
+def calculate_macd(
         values: list[Decimal],
         fast: int = 12,
         slow: int = 26,
@@ -97,7 +100,7 @@ def macd(
     macd_values = [f - s for f, s in zip(fast_ema[offset:], slow_ema)]
 
     macd_value = macd_values[-1]
-    signal_value = ema(macd_values, signal)
+    signal_value = calculate_ema(macd_values, signal)
 
     if signal_value is None:
         return None
@@ -105,7 +108,7 @@ def macd(
     return macd_value, signal_value, macd_value - signal_value
 
 
-def mfi(klines: list[Kline], period: int = 14) -> Optional[Decimal]:
+def calculate_mfi(klines: list[Kline], period: int = 14) -> Optional[Decimal]:
     if len(klines) < period + 1:
         return None
 
@@ -133,7 +136,7 @@ def mfi(klines: list[Kline], period: int = 14) -> Optional[Decimal]:
     return Decimal(100) - Decimal(100) / (Decimal(1) + ratio)
 
 
-def cci(klines: list[Kline], period: int = 20) -> Optional[Decimal]:
+def calculate_cci(klines: list[Kline], period: int = 20) -> Optional[Decimal]:
     if len(klines) < period:
         return None
 
@@ -151,7 +154,7 @@ def cci(klines: list[Kline], period: int = 20) -> Optional[Decimal]:
     return (values[-1] - mean) / (Decimal(0.015) * deviation)
 
 
-def bollinger_bands(
+def calculate_bollinger_bands(
     values: list[Decimal],
     period: int = 20,
     deviations: Decimal = Decimal(2)
@@ -166,7 +169,7 @@ def bollinger_bands(
     return middle + deviations * std, middle, middle - deviations * std
 
 
-def williams_r(klines: list[Kline], period: int = 14) -> Optional[Decimal]:
+def calculate_williams_r(klines: list[Kline], period: int = 14) -> Optional[Decimal]:
     if len(klines) < period:
         return None
 
@@ -180,7 +183,7 @@ def williams_r(klines: list[Kline], period: int = 14) -> Optional[Decimal]:
     return Decimal(-100) * (highest - values[-1].close) / (highest - lowest)
 
 
-def stoch_rsi(values: list[Decimal], period: int = 14) -> Optional[Decimal]:
+def calculate_stoch_rsi(values: list[Decimal], period: int = 14) -> Optional[Decimal]:
     if len(values) < period * 2:
         return None
 
@@ -220,7 +223,7 @@ def stoch_rsi(values: list[Decimal], period: int = 14) -> Optional[Decimal]:
     return (values[-1] - low) / (high - low)
 
 
-def adx(klines: list[Kline], period: int = 14) -> Optional[Decimal]:
+def calculate_adx(klines: list[Kline], period: int = 14) -> Optional[Decimal]:
     if len(klines) < period * 2:
         return None
 
@@ -276,3 +279,100 @@ def adx(klines: list[Kline], period: int = 14) -> Optional[Decimal]:
         result = (result * (period - 1) + value) / period
 
     return result
+
+
+def calculate_qty(
+    account: TradeAccount,
+    instrument: Instrument,
+    balance: WalletBalance,
+    entry_price: Decimal,
+    stop_loss: Decimal,
+    side: OrderSide
+) -> Optional[Decimal]:
+
+    if side == OrderSide.BUY and stop_loss >= entry_price:
+        return None
+
+    if side == OrderSide.SELL and stop_loss <= entry_price:
+        return None
+
+    # Проверяем цены.
+    if entry_price <= 0 or stop_loss <= 0 or entry_price == stop_loss:
+        return None
+
+    # Проверяем баланс.
+    equity = balance.total_equity
+    if equity <= 0:
+        return None
+
+    # Параметры управления риском.
+    risk_percent = Decimal(str(account.risk_percent))
+    max_position_percent = Decimal(str(account.max_position_percent))
+
+    if risk_percent <= 0 or max_position_percent <= 0:
+        return None
+
+    # Параметры инструмента.
+    lot_filter = instrument.lot_size_filter
+
+    min_qty = lot_filter.min_qty
+    max_qty = lot_filter.max_qty
+    qty_step = lot_filter.qty_step
+
+    if min_qty <= 0 or max_qty <= 0 or qty_step <= 0:
+        return None
+
+    # Допустимый убыток по Stop Loss.
+    risk_amount = equity * risk_percent / Decimal("100")
+
+    # Объём с учётом риска.
+    price_distance = abs(entry_price - stop_loss)
+    qty_by_risk = risk_amount / price_distance
+
+    # Максимальная стоимость позиции.
+    max_position_value = equity * max_position_percent / Decimal("100")
+
+    # Объём с учётом ограничения размера позиции.
+    qty_by_position = max_position_value / entry_price
+
+    # Выбираем минимальный объём.
+    qty = min(qty_by_risk, qty_by_position, max_qty)
+
+    # Округляем вниз по шагу количества.
+    qty = (qty / qty_step).to_integral_value(rounding=ROUND_DOWN) * qty_step
+
+    # Проверяем минимальный объём.
+    if qty < min_qty:
+        return None
+
+    return qty
+
+
+def calculate_stop_loss_take_profit(
+    side: OrderSide,
+    entry_price: Decimal,
+    stop_loss_percent: Decimal,
+    take_profit_percent: Decimal
+) -> Optional[tuple[Decimal, Decimal]]:
+
+    if entry_price <= 0:
+        return None
+
+    if stop_loss_percent <= 0 or take_profit_percent <= 0:
+        return None
+
+    sl_percent = stop_loss_percent / Decimal("100")
+    tp_percent = take_profit_percent / Decimal("100")
+
+    if side == OrderSide.BUY:
+        stop_loss = entry_price * (Decimal("1") - sl_percent)
+        take_profit = entry_price * (Decimal("1") + tp_percent)
+
+    elif side == OrderSide.SELL:
+        stop_loss = entry_price * (Decimal("1") + sl_percent)
+        take_profit = entry_price * (Decimal("1") - tp_percent)
+
+    else:
+        return None
+
+    return stop_loss, take_profit

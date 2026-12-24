@@ -21,7 +21,6 @@ class TradeAccountRepository(object):
             api_secret_key=model.api_secret_key,
             risk_percent=model.risk_percent,
             max_position_percent=model.max_position_percent,
-            max_daily_loss_percent=model.max_daily_loss_percent,
             max_open_positions=model.max_open_positions,
             created_at=model.created_at,
             updated_at=model.updated_at
@@ -36,7 +35,6 @@ class TradeAccountRepository(object):
             api_secret_key=trade_account.api_secret_key,
             risk_percent=trade_account.risk_percent,
             max_position_percent=trade_account.max_position_percent,
-            max_daily_loss_percent=trade_account.max_daily_loss_percent,
             max_open_positions=trade_account.max_open_positions
         )
 
@@ -69,7 +67,6 @@ class TradeAccountRepository(object):
             model.api_secret_key = account.api_secret_key
             model.risk_percent = account.risk_percent
             model.max_position_percent = account.max_position_percent
-            model.max_daily_loss_percent = account.max_daily_loss_percent
             model.max_open_positions = account.max_open_positions
 
             await session.commit()

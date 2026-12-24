@@ -29,10 +29,6 @@ class TradePositionRepository(object):
             stop_loss=model.stop_loss,
             take_profit=model.take_profit,
             exit_price=model.exit_price,
-            entry_order_id=model.entry_order_id,
-            exit_order_id=model.exit_order_id,
-            entry_order_link_id=model.entry_order_link_id,
-            exit_order_link_id=model.exit_order_link_id,
             created_at=model.created_at,
             opened_at=model.opened_at,
             closed_at=model.closed_at,
@@ -43,6 +39,7 @@ class TradePositionRepository(object):
         async with self._session_factory() as session:
             async with session.begin():
                 model = TradePositionDAO(
+                    id=position.id,
                     account_id=position.account_id,
                     symbol=position.symbol,
                     category=position.category,
@@ -53,11 +50,7 @@ class TradePositionRepository(object):
                     entry_price=position.entry_price,
                     stop_loss=position.stop_loss,
                     take_profit=position.take_profit,
-                    exit_price=position.exit_price,
-                    entry_order_id=position.entry_order_id,
-                    exit_order_id=position.exit_order_id,
-                    entry_order_link_id=position.entry_order_link_id,
-                    exit_order_link_id=position.exit_order_link_id,
+                    exit_price=position.exit_price
                 )
 
                 session.add(model)
@@ -68,7 +61,7 @@ class TradePositionRepository(object):
 
             return result
 
-    async def get(self, position_id: int) -> Optional[TradePosition]:
+    async def get(self, position_id: str) -> Optional[TradePosition]:
         async with self._session_factory() as session:
             model = await session.get(TradePositionDAO, position_id)
 
@@ -124,7 +117,7 @@ class TradePositionRepository(object):
 
             return self._to_entity(model)
 
-    async def update(self, position_id: int, **values: Any) -> TradePosition:
+    async def update(self, position_id: str, **values: Any) -> TradePosition:
         allowed_fields = {
             "status",
             "qty",

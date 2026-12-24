@@ -73,7 +73,6 @@ class TradeAccountDAO(Base):
 
     risk_percent: Mapped[float] = mapped_column(Float, nullable=False)
     max_position_percent: Mapped[float] = mapped_column(Float, nullable=False)
-    max_daily_loss_percent: Mapped[float] = mapped_column(Float, nullable=False)
     max_open_positions: Mapped[int] = mapped_column(Integer, nullable=False)
 
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
@@ -101,7 +100,7 @@ class TradePositionDAO(Base):
         ),
     )
 
-    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
     account_id: Mapped[int] = mapped_column(ForeignKey("trade_accounts.id", ondelete="RESTRICT"), nullable=False)
     symbol: Mapped[str] = mapped_column(String(32), nullable=False)
     category: Mapped[Category] = mapped_column(Enum(Category), nullable=False)
@@ -109,19 +108,12 @@ class TradePositionDAO(Base):
     position_idx: Mapped[PositionIdx] = mapped_column(Enum(PositionIdx), nullable=False, default=PositionIdx.ONE_WAY)
     status: Mapped[TradeStatus] = mapped_column(Enum(TradeStatus), nullable=False, default=TradeStatus.OPENING)
 
-    initial_qty: Mapped[Decimal] = mapped_column(DecimalType(), nullable=False)
     qty: Mapped[Decimal] = mapped_column(DecimalType(), nullable=False)
 
     entry_price: Mapped[Optional[Decimal]] = mapped_column(DecimalType())
     stop_loss: Mapped[Optional[Decimal]] = mapped_column(DecimalType())
     take_profit: Mapped[Optional[Decimal]] = mapped_column(DecimalType())
     exit_price: Mapped[Optional[Decimal]] = mapped_column(DecimalType())
-
-    entry_order_id: Mapped[Optional[str]] = mapped_column(String(64))
-    exit_order_id: Mapped[Optional[str]] = mapped_column(String(64))
-
-    entry_order_link_id: Mapped[Optional[str]] = mapped_column(String(36), unique=True)
-    exit_order_link_id: Mapped[Optional[str]] = mapped_column(String(36), unique=True)
 
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
     opened_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))

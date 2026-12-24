@@ -52,6 +52,11 @@ class TradingMode(str, Enum):
     LIVE = "live"
 
 
+class CoinType(str, Enum):
+    USDT = "USDT"
+    USDC = "USDC"
+
+
 class TradeStatus(int, Enum):
     OPENING = 0  # Открывается
     OPEN = 1  # Открыта
@@ -146,5 +151,5 @@ class ValueType(int, Enum):
 
 class EventCode(Enum):
     WAITING = 0
-    ENTRY = 1
+    OPEN = 1
     CLOSE = 2

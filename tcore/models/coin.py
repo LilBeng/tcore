@@ -4,7 +4,6 @@ from datetime import datetime
 from operator import attrgetter
 from typing import Union, TypeAlias, Self, Optional
 
-
 from tcore.models.enums import DataType, MarketInterval
 from tcore.models.market import Kline, OpenInterest, FundingRate, CVD, Instrument, Ticker
 from tcore.utils.aggregator import DataAggregator

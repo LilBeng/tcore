@@ -17,7 +17,6 @@ class TradeAccount:
 
     risk_percent: float = 3                         # Риск на одну сделку в %
     max_position_percent: float = 1                 # Максимальный размер позиции в %
-    max_daily_loss_percent: float = 1               # Дневной лимит убытка в %
     max_open_positions: int = 5                     # Максимальное количество одновременно открытых позиций
 
     created_at: Optional[datetime] = None
