@@ -13,7 +13,7 @@ class TradeAccount:
     trading_mode: TradingMode = TradingMode.LIVE    # Режим торговли
 
     api_key: Optional[str] = None
-    api_secret_key: Optional[str] = None
+    api_secret: Optional[str] = None
 
     risk_percent: float = 3                         # Риск на одну сделку в %
     max_position_percent: float = 1                 # Максимальный размер позиции в %
@@ -21,3 +21,5 @@ class TradeAccount:
 
     created_at: Optional[datetime] = None
     updated_at: Optional[datetime] = None
+
+

@@ -56,7 +56,7 @@ class TradeDataService(object):
     async def add_position(self, position: TradePosition) -> TradePosition:
         return await self.database.positions.add(position)
 
-    async def get_position(self, position_id: int) -> Optional[TradePosition]:
+    async def get_position(self, position_id: str) -> Optional[TradePosition]:
         return await self.database.positions.get(position_id)
 
     async def get_positions(self, account_id: Optional[int] = None) -> list[TradePosition]:

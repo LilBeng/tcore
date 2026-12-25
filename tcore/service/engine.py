@@ -6,6 +6,7 @@ from collections import defaultdict
 from concurrent.futures.thread import ThreadPoolExecutor
 from datetime import datetime, timezone, timedelta
 from decimal import Decimal, ROUND_DOWN, ROUND_UP
+from functools import partial
 from typing import Optional, Any
 
 from blinker import Signal
@@ -14,7 +15,16 @@ from pybit.unified_trading import WebSocket
 from tcore.models.account import TradeAccount
 from tcore.models.coin import Coin, CoinSnapshot
 from tcore.models.config import EngineConfig
-from tcore.models.enums import EventType, EventCode, MarketInterval, DataType, TradingMode, OrderSide, TradeStatus
+from tcore.models.enums import (
+    EventType,
+    EventCode,
+    MarketInterval,
+    DataType,
+    TradingMode,
+    OrderSide,
+    TradeStatus,
+    PositionIdx
+)
 from tcore.models.market import Ticker, Trade, Kline
 from tcore.models.position import TradePosition
 from tcore.models.state import PeriodState
@@ -45,7 +55,8 @@ class TradingEngine(object):
         self._accounts: dict[int, TradeAccount] = {}
         self._account_connections: dict[int, ByBitAPI] = {}
 
-        self._ws_connections: dict[WebSocket, set[str]] = defaultdict(set)
+        self._public_connections: dict[WebSocket, set[str]] = defaultdict(set)
+        self._private_connections: dict[int, WebSocket] = {}
 
         self._market_service = MarketDataService(
             url=self._config.market_url,
@@ -70,12 +81,15 @@ class TradingEngine(object):
         # Queues
         self._market_queue: asyncio.Queue[Optional[tuple[EventType, dict]]] = asyncio.Queue()
         self._snapshot_queue: asyncio.Queue[Optional[CoinSnapshot]] = asyncio.Queue()
+        self._private_queue: asyncio.Queue[Optional[tuple[int, dict]]] = asyncio.Queue()
 
         # Workers
         self._market_data_task: Optional[asyncio.Task] = None
         self._strategy_executor_task: Optional[asyncio.Task] = None
         self._instruments_updater_task: Optional[asyncio.Task] = None
-        self._connection_monitor_task: Optional[asyncio.Task] = None
+        self._public_connection_monitor_task: Optional[asyncio.Task] = None
+        self._private_connection_monitor_task: Optional[asyncio.Task] = None
+        self._position_monitor_task: Optional[asyncio.Task] = None
 
         # Синхронизация структуры WebSocket-соединений.
         self._connection_lock = asyncio.Lock()
@@ -87,8 +101,10 @@ class TradingEngine(object):
         self._new_connection_lock = asyncio.Lock()
 
         # Время обнаружения разрыва и следующей попытки восстановления.
-        self._ws_down_since: dict[WebSocket, float] = {}
-        self._ws_retry_after: dict[WebSocket, float] = {}
+        self._public_ws_down_since: dict[WebSocket, float] = {}
+        self._public_ws_retry_after: dict[WebSocket, float] = {}
+        self._private_ws_down_since: dict[int, float] = {}
+        self._private_ws_retry_after: dict[int, float] = {}
 
         # Executor
         self._strategy_executor: Optional[ThreadPoolExecutor] = None
@@ -207,7 +223,7 @@ class TradingEngine(object):
             if coin.is_actual:
                 self._enqueue(self._snapshot_queue, CoinSnapshot.from_coin(coin))
 
-    def _create_connection(self, symbols: list[str]) -> WebSocket:
+    def _create_public_connection(self, symbols: list[str]) -> WebSocket:
         ws = WebSocket(
             testnet=self._config.trading_mode == TradingMode.TESTNET,
             demo=self._config.trading_mode == TradingMode.DEMO,
@@ -233,6 +249,127 @@ class TradingEngine(object):
         )
 
         return ws
+
+    def _create_private_connection(self, account_id: int, account: TradeAccount) -> WebSocket:
+        ws = WebSocket(
+            testnet=account.trading_mode == TradingMode.TESTNET,
+            demo=account.trading_mode == TradingMode.DEMO,
+            channel_type="private",
+            api_key=account.api_key,
+            api_secret=account.api_secret
+        )
+
+        ws.position_stream(callback=partial(self.handle_position, account_id))
+        return ws
+
+    async def _connect_private_account(self, account_id: int) -> None:
+        account = self._accounts.get(account_id)
+        if account is None:
+            raise ValueError(f"Account not found: {account_id}")
+
+        if not account.api_key or not account.api_secret:
+            raise ValueError(f"API credentials missing: account={account_id}")
+
+        old_ws = self._private_connections.pop(account_id, None)
+
+        if old_ws is not None:
+            try:
+                await asyncio.to_thread(old_ws.exit)
+            except Exception: # noqa
+                logger.exception("Error closing old private WebSocket: account=%s", account_id)
+
+        self._private_connections[account_id] = await asyncio.to_thread(
+            self._create_private_connection,
+            account_id,
+            account
+        )
+
+        logger.info("Private WebSocket created: account=%s", account_id)
+
+    async def _process_position_message(self, account_id: int, msg: dict) -> None:
+        if msg.get("topic") != "position":
+            return None
+
+        api = self._account_connections.get(account_id)
+        if api is None:
+            return None
+
+        for item in msg.get("data", []):
+            if item.get("category") != self._config.category.value:
+                continue
+
+            symbol = item["symbol"]
+            position_idx = PositionIdx(int(item["positionIdx"]))
+
+            position = await self._trade_data_service.get_active_position(
+                account_id=account_id,
+                symbol=symbol,
+                position_idx=position_idx
+            )
+
+            if position is None:
+                continue
+
+            qty = Decimal(item["size"])
+
+            if qty > 0:
+                became_open = position.status in (TradeStatus.OPENING, TradeStatus.UNKNOWN)
+
+                values = {
+                    "qty": qty,
+                    "entry_price": Decimal(item["entryPrice"]),
+                    "stop_loss": Decimal(item["stopLoss"]) if item.get("stopLoss") not in ("", "0", None) else None,
+                    "take_profit": Decimal(item["takeProfit"]) if item.get("takeProfit") not in ("", "0", None)
+                    else None
+                }
+
+                if became_open:
+                    values["status"] = TradeStatus.OPEN
+                    open_time = int(item.get("openTime") or 0)
+                    if open_time:
+                        values["opened_at"] = datetime.fromtimestamp(open_time / 1000, timezone.utc)
+
+                changed = any(getattr(position, key) != value for key, value in values.items())
+
+                if changed:
+                    await self._trade_data_service.update_position(position.id, **values)
+                    for key, value in values.items():
+                        setattr(position, key, value)
+
+                if became_open:
+                    logger.info(
+                        "Position opened: account=%s symbol=%s side=%s qty=%s",
+                        account_id, symbol, position.side.value, qty
+                    )
+                    await self.event.send_async(
+                        sender=self.__class__.__name__,
+                        event=EventCode.OPEN,
+                        position=position
+                    )
+
+                continue
+
+            # Нулевой размер подтверждает закрытие только уже открытой позиции.
+            if position.status not in (TradeStatus.OPEN, TradeStatus.CLOSING):
+                continue
+
+            updated_time = int(item.get("updatedTime") or msg.get("creationTime") or 0)
+            closed_at = datetime.fromtimestamp(updated_time / 1000, timezone.utc) if updated_time else datetime.now(
+                timezone.utc)
+
+            position = await self._trade_data_service.update_position(
+                position.id,
+                status=TradeStatus.CLOSED,
+                closed_at=closed_at
+            )
+
+            logger.info("Position closed: account=%s symbol=%s side=%s", account_id, symbol, position.side.value)
+
+            await self.event.send_async(
+                sender=self.__class__.__name__,
+                event=EventCode.CLOSE,
+                position=position
+            )
 
     def _process_trade(self, msg: dict) -> None:
         topic = msg.get("topic", "")
@@ -580,13 +717,13 @@ class TradingEngine(object):
             finally:
                 self._snapshot_queue.task_done()
 
-    async def _worker_monitor_connections(self) -> None:
-        logger.info("WebSocket watchdog started")
+    async def _worker_public_monitor_connections(self) -> None:
+        logger.info("Public WebSocket watchdog started")
 
         while self._running:
             try:
                 async with self._connection_lock:
-                    connections = list(self._ws_connections)
+                    connections = list(self._public_connections)
 
                 for ws in connections:
 
@@ -599,7 +736,7 @@ class TradingEngine(object):
                     async with ws_lock:
 
                         async with self._connection_lock:
-                            if not self._running or ws not in self._ws_connections:
+                            if not self._running or ws not in self._public_connections:
                                 continue
 
                         try:
@@ -611,21 +748,21 @@ class TradingEngine(object):
                         now = time.monotonic()
 
                         async with self._connection_lock:
-                            if not self._running or ws not in self._ws_connections:
+                            if not self._running or ws not in self._public_connections:
                                 continue
 
                             if connected:
-                                self._ws_down_since.pop(ws, None)
-                                self._ws_retry_after.pop(ws, None)
+                                self._public_ws_down_since.pop(ws, None)
+                                self._public_ws_retry_after.pop(ws, None)
                                 continue
 
-                            down_since = self._ws_down_since.setdefault(ws, now)
+                            down_since = self._public_ws_down_since.setdefault(ws, now)
                             disconnected_for = now - down_since
 
                             if disconnected_for < self._config.ws_reconnect_timeout:
                                 continue
 
-                            retry_after = self._ws_retry_after.get(ws, 0)
+                            retry_after = self._public_ws_retry_after.get(ws, 0)
 
                             if now < retry_after:
                                 continue
@@ -642,6 +779,95 @@ class TradingEngine(object):
                 await asyncio.sleep(self._config.ws_monitor_interval)
 
         logger.info("WebSocket watchdog stopped")
+
+    async def _worker_monitor_private_connections(self) -> None:
+        logger.info("Private WebSocket watchdog started")
+
+        while self._running:
+            for account_id in list(self._accounts):
+                try:
+                    now = time.monotonic()
+                    ws = self._private_connections.get(account_id)
+
+                    # Первичное подключение не состоялось или сокет отсутствует.
+                    if ws is None:
+                        if now < self._private_ws_retry_after.get(account_id, 0):
+                            continue
+
+                        logger.warning("Private WebSocket connecting: account=%s", account_id)
+
+                        await self._connect_private_account(account_id)
+                        await self._sync_account_positions(account_id)
+
+                        self._private_ws_down_since.pop(account_id, None)
+                        self._private_ws_retry_after.pop(account_id, None)
+                        continue
+
+                    connected = await asyncio.to_thread(ws.is_connected)
+
+                    if connected:
+                        # После восстановления соединения обязательно сверяем позиции.
+                        if account_id in self._private_ws_down_since:
+                            if now < self._private_ws_retry_after.get(account_id, 0):
+                                continue
+
+                            await self._sync_account_positions(account_id)
+
+                            self._private_ws_down_since.pop(account_id, None)
+                            self._private_ws_retry_after.pop(account_id, None)
+
+                        continue
+
+                    # Соединение потеряно.
+                    down_since = self._private_ws_down_since.setdefault(account_id, now)
+
+                    if now - down_since < self._config.ws_reconnect_timeout:
+                        continue
+
+                    if now < self._private_ws_retry_after.get(account_id, 0):
+                        continue
+
+                    logger.warning("Private WebSocket reconnecting: account=%s", account_id)
+
+                    await self._connect_private_account(account_id)
+                    await self._sync_account_positions(account_id)
+
+                    self._private_ws_down_since.pop(account_id, None)
+                    self._private_ws_retry_after.pop(account_id, None)
+
+                except asyncio.CancelledError:
+                    raise
+
+                except Exception: # noqa
+                    self._private_ws_retry_after[account_id] = time.monotonic() + self._config.ws_retry_delay
+
+                    logger.exception("Private WebSocket error: account=%s", account_id)
+
+            await asyncio.sleep(self._config.ws_monitor_interval)
+
+        logger.info("Private WebSocket watchdog stopped")
+
+    async def _worker_monitor_positions(self) -> None:
+        logger.info("Position event worker started")
+
+        while True:
+            event = await self._private_queue.get()
+
+            try:
+                if event is None:
+                    return None
+
+                account_id, msg = event
+                await self._process_position_message(account_id, msg)
+
+            except asyncio.CancelledError:
+                raise
+
+            except Exception: # noqa
+                logger.exception("Position event processing failed")
+
+            finally:
+                self._private_queue.task_done()
 
     async def _get_coins(self, symbols: Optional[list] = None) -> dict[str, Coin]:
         coins = {}
@@ -762,14 +988,14 @@ class TradingEngine(object):
         async with ws_lock:
 
             async with self._connection_lock:
-                current_symbols = self._ws_connections.get(ws)
+                current_symbols = self._public_connections.get(ws)
 
                 if not current_symbols or not self._running:
                     return None
 
                 symbols = set(current_symbols)
 
-                disconnected_for = time.monotonic() - self._ws_down_since.get(ws, time.monotonic())
+                disconnected_for = time.monotonic() - self._public_ws_down_since.get(ws, time.monotonic())
 
             logger.warning(
                 "WebSocket recovery started: symbols=%d, disconnected_for=%.1fs",
@@ -787,24 +1013,24 @@ class TradingEngine(object):
                     logger.exception("Error closing dead WebSocket")
 
                 # Создаём новое соединение.
-                new_ws = await asyncio.to_thread(self._create_connection, sorted(symbols))
+                new_ws = await asyncio.to_thread(self._create_public_connection, sorted(symbols))
 
                 registered = False
 
                 async with self._connection_lock:
-                    current_symbols = self._ws_connections.get(ws)
+                    current_symbols = self._public_connections.get(ws)
 
                     if self._running and current_symbols is not None:
-                        self._ws_connections.pop(ws)
+                        self._public_connections.pop(ws)
 
-                        self._ws_connections[new_ws] = current_symbols
+                        self._public_connections[new_ws] = current_symbols
 
                         # Передаём блокировку новому соединению.
                         self._ws_locks.pop(ws, None)
                         self._ws_locks[new_ws] = ws_lock
 
-                        self._ws_down_since.pop(ws, None)
-                        self._ws_retry_after.pop(ws, None)
+                        self._public_ws_down_since.pop(ws, None)
+                        self._public_ws_retry_after.pop(ws, None)
 
                         registered = True
 
@@ -825,10 +1051,153 @@ class TradingEngine(object):
                         logger.exception("Error closing failed replacement WebSocket")
 
                 async with self._connection_lock:
-                    if ws in self._ws_connections:
-                        self._ws_retry_after[ws] = time.monotonic() + self._config.ws_retry_delay
+                    if ws in self._public_connections:
+                        self._public_ws_retry_after[ws] = time.monotonic() + self._config.ws_retry_delay
 
                 logger.exception("WebSocket recovery failed: symbols=%s", sorted(symbols))
+
+    async def _add_account_data(self, account: TradeAccount) -> bool:
+        self._accounts[account.id] = account
+        self._account_connections[account.id] = ByBitAPI(
+            Session(
+                pool_connections=self._config.pool_connections,
+                pool_maxsize=self._config.pool_maxsize,
+                max_retries=self._config.max_retries,
+                backoff_factor=self._config.backoff_factor,
+                testnet=account.trading_mode == TradingMode.TESTNET,
+                demo=account.trading_mode == TradingMode.DEMO,
+                api_key=account.api_key,
+                api_secret=account.api_secret
+            )
+        )
+
+        return True
+
+    async def _sync_account_positions(self, account_id: int) -> None:
+        api = self._account_connections.get(account_id)
+        if api is None:
+            logger.error("Cannot sync positions: API connection not found for account %s", account_id)
+            return
+
+        # Сначала всегда получаем фактические позиции Bybit.
+        exchange_positions = await api.load_positions(category=self._config.category)
+        # Затем загружаем локальные активные позиции.
+        positions = await self._trade_data_service.get_active_positions(account_id)
+
+        exchange_map = {(position.symbol, position.position_idx): position for position in exchange_positions}
+        local_keys = {(position.symbol, position.position_idx) for position in positions}
+
+        # Позиции на бирже, для которых нет соответствующих записей в БД.
+        for key, exchange_position in exchange_map.items():
+            if key not in local_keys:
+                logger.error(
+                    "Unknown exchange position detected: account_id=%s, symbol=%s, "
+                    "side=%s, qty=%s, entry_price=%s, position_idx=%s. "
+                    "Position is not present in the local database.",
+                    account_id,
+                    exchange_position.symbol,
+                    exchange_position.side,
+                    exchange_position.qty,
+                    exchange_position.entry_price,
+                    exchange_position.position_idx
+                )
+
+        for position in positions:
+            exchange_position = exchange_map.get((position.symbol, position.position_idx))
+
+            if exchange_position is not None:
+                became_open = position.status in (TradeStatus.OPENING, TradeStatus.UNKNOWN)
+
+                values = {
+                    "qty": exchange_position.qty,
+                    "entry_price": exchange_position.entry_price,
+                    "stop_loss": exchange_position.stop_loss,
+                    "take_profit": exchange_position.take_profit
+                }
+
+                if became_open:
+                    values["status"] = TradeStatus.OPEN
+
+                changed = any(getattr(position, key) != value for key, value in values.items())
+
+                if changed:
+                    position = await self._trade_data_service.update_position(position.id, **values)
+
+                if became_open:
+                    logger.info(
+                        "Position restored: account=%s symbol=%s side=%s qty=%s",
+                        account_id, position.symbol, position.side.value, position.qty
+                    )
+
+                    await self.event.send_async(
+                        sender=self.__class__.__name__,
+                        event=EventCode.OPEN,
+                        position=position
+                    )
+
+                continue
+
+            # Если позиция ранее была открыта, её отсутствие на бирже означает закрытие.
+            if position.status in (TradeStatus.OPEN, TradeStatus.CLOSING):
+                await self._mark_position_closed(position)
+                continue
+
+            # OPENING / UNKNOWN: выясняем результат входной заявки.
+            orders = await api.load_order_history(
+                category=position.category,
+                order_link_id=position.id
+            )
+
+            order = next((item for item in orders if item.order_link_id == position.id), None)
+            if order is None:
+                # Нет подтверждения результата заявки. Оставляем статус без изменений.
+                continue
+
+            if not order.status.is_closed:
+                # Заявка ещё исполняется или её статус не является конечным.
+                continue
+
+            if order.executed_qty > 0:
+                # Заявка исполнилась, но позиции уже нет.
+                await self._mark_position_closed(position)
+            else:
+                # Входная заявка завершилась без исполнения.
+                # Позиция фактически не открывалась, поэтому событие CLOSE не отправляем.
+                position = await self._trade_data_service.update_position(
+                    position.id,
+                    status=TradeStatus.CLOSED,
+                    closed_at=datetime.now(timezone.utc)
+                )
+
+                logger.info(
+                    "Entry order finished without execution: account=%s symbol=%s status=%s",
+                    account_id, position.symbol, order.status
+                )
+
+        logger.info("Account positions synchronized: account=%s", account_id)
+
+    async def _mark_position_closed(self, position: TradePosition) -> None:
+        if position.status == TradeStatus.CLOSED:
+            return None
+
+        closed_at = datetime.now(timezone.utc)
+
+        position = await self._trade_data_service.update_position(
+            position.id,
+            status=TradeStatus.CLOSED,
+            closed_at=closed_at
+        )
+
+        logger.info(
+            "Position closed: account=%s symbol=%s side=%s",
+            position.account_id, position.symbol, position.side.value
+        )
+
+        await self.event.send_async(
+            sender=self.__class__.__name__,
+            event=EventCode.CLOSE,
+            position=position
+        )
 
     def handle_trade(self, msg: dict) -> None:
         self._enqueue(self._market_queue, EventType.TRADE, msg)
@@ -839,17 +1208,20 @@ class TradingEngine(object):
     def handle_kline(self, msg: dict) -> None:
         self._enqueue(self._market_queue, EventType.KLINE, msg)
 
+    def handle_position(self, account_id: int, msg: dict) -> None:
+        self._enqueue(self._private_queue, account_id, msg)
+
     async def subscribe_symbol(self, symbol: str) -> None:
         while self._running:
 
             # Проверяем наличие символа и выбираем подходящий сокет.
             async with self._connection_lock:
-                if any(symbol in symbols for symbols in self._ws_connections.values()):
+                if any(symbol in symbols for symbols in self._public_connections.values()):
                     return None
 
                 ws = next(
                     (
-                        ws for ws, symbols in self._ws_connections.items()
+                        ws for ws, symbols in self._public_connections.items()
                         if len(symbols) < self._config.max_subscribe_size
                     ),
                     None
@@ -866,12 +1238,12 @@ class TradingEngine(object):
                         if not self._running:
                             return None
 
-                        if any(symbol in symbols for symbols in self._ws_connections.values()):
+                        if any(symbol in symbols for symbols in self._public_connections.values()):
                             return None
 
                         ws = next(
                             (
-                                ws for ws, symbols in self._ws_connections.items()
+                                ws for ws, symbols in self._public_connections.items()
                                 if len(symbols) < self._config.max_subscribe_size
                             ),
                             None
@@ -882,7 +1254,7 @@ class TradingEngine(object):
                         continue
 
                     new_ws = await asyncio.to_thread(
-                        self._create_connection,
+                        self._create_public_connection,
                         [symbol]
                     )
 
@@ -892,9 +1264,9 @@ class TradingEngine(object):
                         if self._running:
                             if not any(
                                     symbol in symbols
-                                    for symbols in self._ws_connections.values()
+                                    for symbols in self._public_connections.values()
                             ):
-                                self._ws_connections[new_ws] = {symbol}
+                                self._public_connections[new_ws] = {symbol}
                                 self._ws_locks[new_ws] = asyncio.Lock()
                                 registered = True
 
@@ -902,7 +1274,7 @@ class TradingEngine(object):
                         await asyncio.to_thread(new_ws.exit)
                         return
 
-                    logger.info(f"New WebSocket #{len(self._ws_connections)} created for {symbol}")
+                    logger.info(f"New WebSocket #{len(self._public_connections)} created for {symbol}")
                     return None
 
             # Работаем с выбранным соединением независимо от остальных.
@@ -912,7 +1284,7 @@ class TradingEngine(object):
                     if not self._running:
                         return None
 
-                    symbols = self._ws_connections.get(ws)
+                    symbols = self._public_connections.get(ws)
 
                     # Сокет мог быть заменён во время ожидания блокировки.
                     if symbols is None:
@@ -930,11 +1302,11 @@ class TradingEngine(object):
                 ws.subscribe(f"kline.{self._config.interval.value}.{{symbol}}", self.handle_kline, [symbol])
 
                 async with self._connection_lock:
-                    self._ws_connections[ws].add(symbol)
+                    self._public_connections[ws].add(symbol)
 
                 logger.info(
-                    f"WebSocket #{len(self._ws_connections)} - Symbol added: {symbol}, "
-                    f"symbols={len(self._ws_connections[ws])}",
+                    f"WebSocket #{len(self._public_connections)} - Symbol added: {symbol}, "
+                    f"symbols={len(self._public_connections[ws])}",
                 )
 
                 return None
@@ -945,7 +1317,7 @@ class TradingEngine(object):
             async with self._connection_lock:
                 ws = next(
                     (
-                        ws for ws, symbols in self._ws_connections.items()
+                        ws for ws, symbols in self._public_connections.items()
                         if symbol in symbols
                     ),
                     None
@@ -959,7 +1331,7 @@ class TradingEngine(object):
             async with ws_lock:
 
                 async with self._connection_lock:
-                    symbols = self._ws_connections.get(ws)
+                    symbols = self._public_connections.get(ws)
 
                     # Соединение могло быть заменено при восстановлении.
                     if symbols is None:
@@ -974,7 +1346,7 @@ class TradingEngine(object):
                 ws.unsubscribe(f"kline.{self._config.interval.value}.{symbol}")
 
                 async with self._connection_lock:
-                    symbols = self._ws_connections.get(ws)
+                    symbols = self._public_connections.get(ws)
 
                     if symbols is None:
                         continue
@@ -985,10 +1357,10 @@ class TradingEngine(object):
                     empty = not symbols
 
                     if empty:
-                        self._ws_connections.pop(ws, None)
+                        self._public_connections.pop(ws, None)
                         self._ws_locks.pop(ws, None)
-                        self._ws_down_since.pop(ws, None)
-                        self._ws_retry_after.pop(ws, None)
+                        self._public_ws_down_since.pop(ws, None)
+                        self._public_ws_retry_after.pop(ws, None)
 
                 logger.info("Symbol removed: %s, socket_symbols=%d", symbol, remaining)
 
@@ -997,6 +1369,121 @@ class TradingEngine(object):
                     logger.info("Empty WebSocket closed")
 
                 return None
+
+    async def create_account(self, account: TradeAccount) -> None:
+        account = await self._trade_data_service.add_account(account)
+
+        if not self._running:
+            return None
+
+        await self._add_account_data(account)
+
+        if not account.api_key or not account.api_secret:
+            return None
+
+        try:
+            await self._connect_private_account(account.id)
+            await self._sync_account_positions(account.id)
+
+        except Exception: # noqa
+            self._private_ws_down_since.setdefault(account.id, time.monotonic())
+            self._private_ws_retry_after[account.id] = time.monotonic() + self._config.ws_retry_delay
+
+            logger.exception("Failed to connect new account: account=%s", account.id)
+
+    async def update_account(self, account: TradeAccount) -> bool:
+        accounts = await self._trade_data_service.get_accounts()
+        current = next((item for item in accounts if item.id == account.id), None)
+
+        if current is None:
+            return False
+
+        positions = await self._trade_data_service.get_active_positions(account.id)
+
+        same_settings = (
+                current.trading_mode == account.trading_mode
+                and current.api_key == account.api_key
+                and current.api_secret == account.api_secret
+                and current.risk_percent == account.risk_percent
+                and current.max_position_percent == account.max_position_percent
+                and current.max_open_positions == account.max_open_positions
+        )
+
+        # Активный аккаунт можно только деактивировать, не меняя его параметры.
+        deactivation_only = current.is_active and not account.is_active and same_settings
+
+        if current.is_active and not deactivation_only:
+            return False
+
+        # При наличии позиций разрешаем только деактивацию аккаунта.
+        if positions and not deactivation_only:
+            return False
+
+        await self._trade_data_service.update_account(account)
+
+        if not self._running:
+            return True
+
+        # При простой деактивации оставляем API и WebSocket:
+        # они нужны для сопровождения уже открытых позиций.
+        if deactivation_only:
+            self._accounts[account.id] = account
+            return True
+
+        old_ws = self._private_connections.pop(account.id, None)
+
+        if old_ws is not None:
+            try:
+                await asyncio.to_thread(old_ws.exit)
+            except Exception: # noqa
+                logger.exception("Error closing private WebSocket: account=%s", account.id)
+
+        self._private_ws_down_since.pop(account.id, None)
+        self._private_ws_retry_after.pop(account.id, None)
+
+        await self._add_account_data(account)
+
+        if account.api_key and account.api_secret:
+            try:
+                await self._connect_private_account(account.id)
+                await self._sync_account_positions(account.id)
+
+            except Exception: # noqa
+                self._private_ws_down_since.setdefault(account.id, time.monotonic())
+                self._private_ws_retry_after[account.id] = time.monotonic() + self._config.ws_retry_delay
+
+                logger.exception("Failed to update private connection: account=%s", account.id)
+
+        return True
+
+    async def delete_account(self, account: TradeAccount) -> bool:
+        accounts = await self._trade_data_service.get_accounts()
+        current = next((item for item in accounts if item.id == account.id), None)
+
+        if current is None or current.is_active:
+            return False
+
+        if await self._trade_data_service.get_active_positions(account.id):
+            return False
+
+        ws = self._private_connections.pop(account.id, None)
+
+        if ws is not None:
+            try:
+                await asyncio.to_thread(ws.exit)
+            except Exception: # noqa
+                logger.exception("Error closing private WebSocket: account=%s", account.id)
+
+        self._private_ws_down_since.pop(account.id, None)
+        self._private_ws_retry_after.pop(account.id, None)
+
+        self._private_connections.pop(account.id, None)
+        self._account_connections.pop(account.id, None)
+        self._accounts.pop(account.id, None)
+
+        await self._trade_data_service.delete_account(account.id)
+
+        return True
 
     async def start(self, symbols: Optional[list] = None) -> None:
         if self._running:
@@ -1021,6 +1508,11 @@ class TradingEngine(object):
         self._loop = asyncio.get_running_loop()
         self._running = True
 
+        self._strategy_executor = ThreadPoolExecutor(
+            max_workers=self._config.strategy_workers,
+            thread_name_prefix="strategy-executor"
+        )
+
         logger.info(
             f"Starting market stream: "
             f"{len(symbols_to_subscribe)} symbols, "
@@ -1034,25 +1526,54 @@ class TradingEngine(object):
             name="market-data-worker"
         )
 
-        self._strategy_executor_task = asyncio.create_task(
-            self._worker_strategy_executor(),
-            name="strategy-executor-worker"
-        )
-
         self._instruments_updater_task = asyncio.create_task(
             self._worker_instruments_updater(symbols),
             name="instruments-updater-worker"
         )
 
-        self._connection_monitor_task = asyncio.create_task(
-            self._worker_monitor_connections(),
-            name="websocket-watchdog-worker"
+        self._position_monitor_task = asyncio.create_task(
+            self._worker_monitor_positions(),
+            name="position-monitor-worker"
         )
 
-        self._strategy_executor = ThreadPoolExecutor(
-            max_workers=self._config.strategy_workers,
-            thread_name_prefix="strategy-executor"
+        self._strategy_executor_task = asyncio.create_task(
+            self._worker_strategy_executor(),
+            name="strategy-executor-worker"
         )
+
+        self._private_connection_monitor_task = asyncio.create_task(
+            self._worker_monitor_private_connections(),
+            name="private-connection-watchdog"
+        )
+
+        self._public_connection_monitor_task = asyncio.create_task(
+            self._worker_public_monitor_connections(),
+            name="public-connection-watchdog"
+        )
+
+        # Получение аккаунтов для торговли
+        accounts = await self._trade_data_service.get_accounts()
+
+        for account in accounts:
+            await self._add_account_data(account)
+
+        for account_id, account in self._accounts.items():
+            if not account.api_key or not account.api_secret:
+                logger.warning("Private WebSocket credentials missing: account=%s", account_id)
+                continue
+
+            try:
+                await self._connect_private_account(account_id)
+                await self._sync_account_positions(account_id)
+
+                self._private_ws_down_since.pop(account_id, None)
+                self._private_ws_retry_after.pop(account_id, None)
+
+            except Exception: # noqa
+                self._private_ws_down_since.setdefault(account_id, time.monotonic())
+                self._private_ws_retry_after[account_id] = time.monotonic() + self._config.ws_retry_delay
+
+                logger.exception("Failed to initialize private connection: account=%s", account_id)
 
         downloads = self.merge_requirements(*[strategy.downloads for strategy in self._strategies])
 
@@ -1076,10 +1597,10 @@ class TradingEngine(object):
 
                         if DataType.OPEN_INTEREST in downloads:
                             if self._config.interval.oi_interval:
-                                tasks[DataType.KLINE] = self._api.load_open_interest(
+                                tasks[DataType.OPEN_INTEREST] = self._api.load_open_interest(
                                     symbol,
                                     self._config.interval.oi_interval,
-                                    downloads.get(DataType.KLINE)
+                                    downloads.get(DataType.OPEN_INTEREST)
                                 )
 
                         objects = await asyncio.gather(*tasks.values())
@@ -1093,29 +1614,21 @@ class TradingEngine(object):
                                 if task == DataType.OPEN_INTEREST:
                                     coin.extend_open_interests(values)
 
-                            open_timestamp, close_timestamp = self.get_period(
-                                datetime.now(tz=timezone.utc),
-                                self._config.interval
-                            )
-
-                            if values[-1].timestamp == open_timestamp:
-                                self._market_service.writer.add_many(symbol, values[:-1])
-                            else:
-                                self._market_service.writer.add_many(symbol, values)
+                            self._market_service.writer.add_many(symbol, values)
 
                         # Подписываемся на рыночные данные
                         await self.subscribe_symbol(symbol)
 
             else:
-                ws = await asyncio.to_thread(self._create_connection, chunk)
+                ws = await asyncio.to_thread(self._create_public_connection, chunk)
 
                 async with self._connection_lock:
-                    self._ws_connections[ws] = set(chunk)
+                    self._public_connections[ws] = set(chunk)
                     self._ws_locks[ws] = asyncio.Lock()
 
-                logger.info(f"WebSocket #{len(self._ws_connections)}: {len(chunk)} symbols")
+                logger.info(f"WebSocket #{len(self._public_connections)}: {len(chunk)} symbols")
 
-        logger.info(f"Market stream started: {len(self._ws_connections)} WebSockets")
+        logger.info(f"Market stream started: {len(self._public_connections)} WebSockets")
 
     async def stop(self) -> None:
         if not self._running:
@@ -1125,8 +1638,37 @@ class TradingEngine(object):
 
         self._running = False
 
+        # Останавливаем приватный watchdog.
+        if self._private_connection_monitor_task is not None:
+            self._private_connection_monitor_task.cancel()
+
+            try:
+                await self._private_connection_monitor_task
+            except asyncio.CancelledError:
+                pass
+
+            self._private_connection_monitor_task = None
+
+        # Закрываем приватные WebSocket.
+        for account_id, ws in list(self._private_connections.items()):
+            try:
+                await asyncio.to_thread(ws.exit)
+            except Exception: # noqa
+                logger.exception("Error closing private WebSocket: account=%s", account_id)
+
+        self._private_connections.clear()
+        self._private_ws_down_since.clear()
+        self._private_ws_retry_after.clear()
+
+        # Дожидаемся обработки уже полученных приватных событий.
+        if self._position_monitor_task is not None:
+            await self._private_queue.join()
+            await self._private_queue.put(None)
+            await self._position_monitor_task
+            self._position_monitor_task = None
+
         # Останавливаем обновление инструментов.
-        if self._instruments_updater_task:
+        if self._instruments_updater_task is not None:
             self._instruments_updater_task.cancel()
 
             try:
@@ -1136,13 +1678,14 @@ class TradingEngine(object):
 
             self._instruments_updater_task = None
 
-        # Останавливаем watchdog.
-        if self._connection_monitor_task:
-            await self._connection_monitor_task
-            self._connection_monitor_task = None
+        # Останавливаем публичный watchdog.
+        if self._public_connection_monitor_task is not None:
+            await self._public_connection_monitor_task
+            self._public_connection_monitor_task = None
 
+        # Закрываем публичные WebSocket.
         async with self._connection_lock:
-            connections = [(ws, self._ws_locks.get(ws)) for ws in self._ws_connections]
+            connections = [(ws, self._ws_locks.get(ws)) for ws in self._public_connections]
 
         for ws, ws_lock in connections:
             if ws_lock is None:
@@ -1152,21 +1695,23 @@ class TradingEngine(object):
                 try:
                     await asyncio.to_thread(ws.exit)
                 except Exception: # noqa
-                    logger.exception("Error closing WebSocket")
+                    logger.exception("Error closing public WebSocket")
 
         async with self._connection_lock:
-            self._ws_connections.clear()
+            self._public_connections.clear()
             self._ws_locks.clear()
-            self._ws_down_since.clear()
-            self._ws_retry_after.clear()
+            self._public_ws_down_since.clear()
+            self._public_ws_retry_after.clear()
 
+        # Завершаем обработку рыночных событий.
         await self._market_queue.join()
 
-        if self._market_data_task:
+        if self._market_data_task is not None:
             await self._market_queue.put(None)
             await self._market_data_task
             self._market_data_task = None
 
+        # Завершаем обработку стратегий.
         await self._snapshot_queue.join()
 
         if self._strategy_executor_task is not None:
@@ -1174,18 +1719,102 @@ class TradingEngine(object):
             await self._strategy_executor_task
             self._strategy_executor_task = None
 
-        if self._strategy_executor:
+        if self._strategy_executor is not None:
             self._strategy_executor.shutdown(wait=True)
             self._strategy_executor = None
 
         self._coins.clear()
         self._states.clear()
         self._accounts.clear()
+        self._account_connections.clear()
 
         await self._market_service.stop()
-
         await self._trade_data_service.stop()
 
         self._loop = None
 
         logger.info("Market data stream stopped")
+
+    async def restart(self) -> None:
+        if not self._running:
+            logger.warning("Cannot restart: engine is not running")
+            return None
+
+        symbols = list(self._coins)
+
+        logger.info("Restarting trading engine...")
+
+        await self.stop()
+        await self.start(symbols)
+
+    async def close_active_positions(self, account: TradeAccount) -> bool:
+        api = self._account_connections.get(account.id)
+        if api is None:
+            logger.error("API connection not found: account=%s", account.id)
+            return False
+
+        try:
+            await self._sync_account_positions(account.id)
+        except Exception: # noqa
+            logger.exception("Failed to synchronize positions: account=%s", account.id)
+            return False
+
+        positions = await self._trade_data_service.get_active_positions(account.id)
+        success = True
+
+        for position in positions:
+            if position.status == TradeStatus.CLOSING:
+                continue
+
+            if position.status != TradeStatus.OPEN:
+                success = False
+                logger.warning(
+                    "Cannot close position with status: account=%s symbol=%s status=%s",
+                    account.id, position.symbol, position.status
+                )
+                continue
+
+            close_side = OrderSide.SELL if position.side == OrderSide.BUY else OrderSide.BUY
+
+            await self._trade_data_service.update_position(
+                position.id,
+                status=TradeStatus.CLOSING
+            )
+
+            try:
+                receipt = await api.place_market_order(
+                    symbol=position.symbol,
+                    side=close_side,
+                    qty=position.qty,
+                    position_idx=position.position_idx,
+                    order_link_id=uuid.uuid4().hex,
+                    category=position.category,
+                    reduce_only=True
+                )
+
+                if receipt is None:
+                    await self._trade_data_service.update_position(
+                        position.id,
+                        status=TradeStatus.UNKNOWN
+                    )
+                    success = False
+                    continue
+
+                logger.info(
+                    "Position close order submitted: account=%s symbol=%s order_id=%s",
+                    account.id, position.symbol, receipt.order_id
+                )
+
+            except Exception: # noqa
+                logger.exception(
+                    "Failed to submit position close order: account=%s symbol=%s",
+                    account.id, position.symbol
+                )
+
+                await self._trade_data_service.update_position(
+                    position.id,
+                    status=TradeStatus.UNKNOWN
+                )
+                success = False
+
+        return success

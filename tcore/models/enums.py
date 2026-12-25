@@ -46,6 +46,33 @@ class OrderSide(str, Enum):
     SELL = "Sell"  # Мейкер продал (Тейкер купил) SHORT
 
 
+class OrderStatus(str, Enum):
+    NEW = "New"
+    PARTIALLY_FILLED = "PartiallyFilled"
+    UNTRIGGERED = "Untriggered"
+
+    REJECTED = "Rejected"
+    PARTIALLY_FILLED_CANCELED = "PartiallyFilledCanceled"
+    FILLED = "Filled"
+    CANCELLED = "Cancelled"
+    TRIGGERED = "Triggered"
+    DEACTIVATED = "Deactivated"
+
+    @property
+    def is_open(self) -> bool:
+        return self in {self.NEW, self.PARTIALLY_FILLED, self.UNTRIGGERED}
+
+    @property
+    def is_closed(self) -> bool:
+        return self in {
+            self.REJECTED,
+            self.PARTIALLY_FILLED_CANCELED,
+            self.FILLED,
+            self.CANCELLED,
+            self.DEACTIVATED
+        }
+
+
 class TradingMode(str, Enum):
     TESTNET = "testnet"
     DEMO = "demo"

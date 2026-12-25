@@ -18,7 +18,7 @@ class TradeAccountRepository(object):
             is_active=model.is_active,
             trading_mode=model.trading_mode,
             api_key=model.api_key,
-            api_secret_key=model.api_secret_key,
+            api_secret=model.api_secret,
             risk_percent=model.risk_percent,
             max_position_percent=model.max_position_percent,
             max_open_positions=model.max_open_positions,
@@ -32,7 +32,7 @@ class TradeAccountRepository(object):
             is_active=trade_account.is_active,
             trading_mode=trade_account.trading_mode,
             api_key=trade_account.api_key,
-            api_secret_key=trade_account.api_secret_key,
+            api_secret=trade_account.api_secret,
             risk_percent=trade_account.risk_percent,
             max_position_percent=trade_account.max_position_percent,
             max_open_positions=trade_account.max_open_positions
@@ -64,7 +64,7 @@ class TradeAccountRepository(object):
             model.is_active = account.is_active
             model.trading_mode = account.trading_mode
             model.api_key = account.api_key
-            model.api_secret_key = account.api_secret_key
+            model.api_secret = account.api_secret
             model.risk_percent = account.risk_percent
             model.max_position_percent = account.max_position_percent
             model.max_open_positions = account.max_open_positions

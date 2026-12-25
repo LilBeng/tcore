@@ -19,6 +19,7 @@ class EngineConfig(object):
     max_records: int = 10_000                       # Максимальное количество хранимых записей
     buffer_size: int = 10                           # Количество записей в буфере до пакетной записи
     flush_interval: int = 120                       # Максимальное время ожидания сброса буфера (сек.)
+    position_interval: int = 30                     # Максимальное время обновления позиций (сек.)
 
     # Bybit
     trading_mode = TradingMode.LIVE                 # Режим торговли

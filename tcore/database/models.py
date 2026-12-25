@@ -69,7 +69,7 @@ class TradeAccountDAO(Base):
     testnet: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
 
     api_key: Mapped[str] = mapped_column(String(512), nullable=True)
-    api_secret_key: Mapped[str] = mapped_column(String(512), nullable=True)
+    api_secret: Mapped[str] = mapped_column(String(512), nullable=True)
 
     risk_percent: Mapped[float] = mapped_column(Float, nullable=False)
     max_position_percent: Mapped[float] = mapped_column(Float, nullable=False)

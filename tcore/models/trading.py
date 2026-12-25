@@ -3,7 +3,7 @@ from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Optional
 
-from tcore.models.enums import Category, PositionIdx, OrderSide
+from tcore.models.enums import Category, PositionIdx, OrderSide, OrderStatus
 
 
 @dataclass(slots=True)
@@ -55,22 +55,22 @@ class ExchangePosition:
 
 @dataclass(slots=True)
 class TradeOrder:
-    order_id: str                   # ID заявки от Bybit
-    order_link_id: str              # Наш идентификатор заявки
+    order_id: str                       # ID заявки от Bybit
+    order_link_id: str                  # Наш идентификатор заявки
 
-    symbol: str                     # Торговый инструмент
-    side: OrderSide                 # BUY / SELL
-    position_idx: PositionIdx       # Индекс позиции
+    symbol: str                         # Торговый инструмент
+    side: OrderSide                     # BUY / SELL
+    position_idx: PositionIdx           # Индекс позиции
 
-    qty: Decimal                    # Запрошенный объём
-    executed_qty: Decimal            # Фактически исполненный объём
-    average_price: Optional[Decimal]  # Средняя цена исполнения
+    qty: Decimal                        # Запрошенный объём
+    executed_qty: Decimal               # Фактически исполненный объём
+    average_price: Optional[Decimal]    # Средняя цена исполнения
 
-    status: str                     # Статус заявки Bybit
-    reduce_only: bool               # Только уменьшение позиции
+    status: OrderStatus                 # Статус заявки Bybit
+    reduce_only: bool                   # Только уменьшение позиции
 
-    created_at: datetime            # Время создания заявки
-    updated_at: datetime            # Время последнего обновления
+    created_at: datetime                # Время создания заявки
+    updated_at: datetime                # Время последнего обновления
 
     @classmethod
     def from_api(cls, data: dict) -> "TradeOrder":
@@ -83,7 +83,7 @@ class TradeOrder:
             qty=Decimal(data["qty"]),
             executed_qty=Decimal(data["cumExecQty"]),
             average_price=Decimal(data["avgPrice"]) if data.get("avgPrice") else None,
-            status=data["orderStatus"],
+            status=OrderStatus(data["orderStatus"]),
             reduce_only=bool(data["reduceOnly"]),
             created_at=datetime.fromtimestamp(int(data["createdTime"]) / 1000, timezone.utc),
             updated_at=datetime.fromtimestamp(int(data["updatedTime"]) / 1000, timezone.utc)

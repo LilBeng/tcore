@@ -315,13 +315,14 @@ class ByBitAPI:
         category: Category = Category.LINEAR,
         symbol: Optional[str] = None,
         coin_type: CoinType = CoinType.USDT,
+        limit: int = 200,
         max_retries: int = 3
     ) -> list[ExchangePosition]:
         positions = []
         cursor = None
 
         while True:
-            params = {"category": category.value, "limit": 200}
+            params = {"category": category.value, "limit": min(200, limit)}
 
             if symbol:
                 params["symbol"] = symbol
@@ -457,53 +458,49 @@ class ByBitAPI:
 
         return WalletBalance.from_api(accounts[0])
 
+    async def load_closed_pnl(
+        self,
+        category: Category = Category.LINEAR,
+        symbol: Optional[str] = None,
+        start_time: Optional[int] = None,
+        end_time: Optional[int] = None,
+        limit: int = 100,
+        max_retries: int = 3
+    ) -> list[dict]:
+        if category not in (Category.LINEAR, Category.INVERSE):
+            raise ValueError("Closed PnL is supported only for LINEAR and INVERSE")
 
-async def load_closed_pnl(
-    self,
-    category: Category = Category.LINEAR,
-    symbol: Optional[str] = None,
-    start_time: Optional[int] = None,
-    end_time: Optional[int] = None,
-    limit: int = 200,
-    max_retries: int = 3
-) -> list[dict]:
-    if category not in (Category.LINEAR, Category.INVERSE):
-        raise ValueError("Closed PnL is supported only for LINEAR and INVERSE")
+        if start_time is not None and end_time is not None and end_time < start_time:
+            raise ValueError("end_time must be greater than or equal to start_time")
 
-    if not 1 <= limit <= 200:
-        raise ValueError("limit must be between 1 and 200")
+        if start_time is not None and end_time is not None and (end_time - start_time) > 7 * 24 * 60 * 60 * 1000: # noqa
+            raise ValueError("Time range must not exceed 7 days")
 
-    if start_time is not None and end_time is not None and end_time < start_time:
-        raise ValueError("end_time must be greater than or equal to start_time")
+        params = {"category": category.value, "limit": min(100, limit)}
 
-    if start_time is not None and end_time is not None and (end_time - start_time) > 7 * 24 * 60 * 60 * 1000: # noqa
-        raise ValueError("Time range must not exceed 7 days")
+        if symbol is not None:
+            params["symbol"] = symbol
+        if start_time is not None:
+            params["startTime"] = start_time
+        if end_time is not None:
+            params["endTime"] = end_time
 
-    params = {"category": category.value, "limit": limit}
+        result = []
 
-    if symbol is not None:
-        params["symbol"] = symbol
-    if start_time is not None:
-        params["startTime"] = start_time
-    if end_time is not None:
-        params["endTime"] = end_time
+        while True:
+            resp = await self._fetch_with_retry(
+                partial(self.session.get_closed_pnl, **params),
+                "Failed to load closed PnL",
+                max_retries
+            )
 
-    result = []
+            data = resp["result"]
+            result.extend(data.get("list", []))
 
-    while True:
-        resp = await self._fetch_with_retry(
-            partial(self.session.get_closed_pnl, **params),
-            "Failed to load closed PnL",
-            max_retries
-        )
+            cursor = data.get("nextPageCursor")
+            if not cursor:
+                break
 
-        data = resp["result"]
-        result.extend(data.get("list", []))
+            params["cursor"] = cursor
 
-        cursor = data.get("nextPageCursor")
-        if not cursor:
-            break
-
-        params["cursor"] = cursor
-
-    return result
+        return result

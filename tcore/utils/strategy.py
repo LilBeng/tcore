@@ -8,7 +8,6 @@ from typing import DefaultDict
 
 from tcore.models.coin import CoinSnapshot
 from tcore.models.enums import MarketInterval, DataType, EventCode, ValueType, OrderSide, PositionIdx
-from tcore.utils.indicator import sma
 
 
 @dataclass(slots=True)
