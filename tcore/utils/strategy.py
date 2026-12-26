@@ -8,6 +8,7 @@ from typing import DefaultDict
 
 from tcore.models.coin import CoinSnapshot
 from tcore.models.enums import MarketInterval, DataType, EventCode, ValueType, OrderSide, PositionIdx
+from tcore.utils.indicator import calculate_sma
 
 
 @dataclass(slots=True)
@@ -27,8 +28,7 @@ class BaseStrategy(ABC):
             side: OrderSide,
             stop_loss_percent: float,
             take_profit_percent: float,
-            downloads: dict[DataType, int],
-            position_idx: PositionIdx = PositionIdx.ONE_WAY
+            downloads: dict[DataType, int]
     ) -> None:
         self._interval = interval
         self._side = side
@@ -36,8 +36,6 @@ class BaseStrategy(ABC):
         self._take_profit_percent = take_profit_percent
 
         self._downloads = downloads
-
-        self._position_ids = position_idx
 
     @classmethod
     def name(cls) -> str:
@@ -65,7 +63,7 @@ class BaseStrategy(ABC):
 
     @property
     def position_idx(self) -> PositionIdx:
-        return self._position_ids
+        return PositionIdx.ONE_WAY
 
     @staticmethod
     def get_period(timestamp: datetime, interval: MarketInterval) -> tuple[datetime, datetime]:
@@ -106,7 +104,7 @@ class BaseStrategy(ABC):
 
         array = snapshot.aggregate(data_type, interval)
         if value_type == ValueType.VOLUME_SMA_9:
-            array = sma([obj.volume for obj in array], 9)
+            array = calculate_sma([obj.volume for obj in array], 9)
 
         for obj in array[-length - 1:]:
             if value_type == ValueType.PRICE:
@@ -163,10 +161,9 @@ class Strategy(BaseStrategy):
             side: OrderSide,
             stop_loss_percent: float,
             take_profit_percent: float,
-            downloads: dict[DataType, int],
-            position_ids: PositionIdx = PositionIdx.ONE_WAY
+            downloads: dict[DataType, int]
     ) -> None:
-        super().__init__(interval, side, stop_loss_percent, take_profit_percent, downloads, position_ids)
+        super().__init__(interval, side, stop_loss_percent, take_profit_percent, downloads)
 
         self._tracking: set[str] = set()
 
