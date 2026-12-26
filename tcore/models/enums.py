@@ -161,6 +161,11 @@ class EventType(int, Enum):
     TICKER = 2
 
 
+class PrivateEventType(int, Enum):
+    POSITION = 0
+    EXECUTION = 1
+
+
 class DataType(int, Enum):
     KLINE = 0
     OPEN_INTEREST = 1

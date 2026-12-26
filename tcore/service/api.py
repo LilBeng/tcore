@@ -2,6 +2,7 @@
 import asyncio
 import logging
 import time
+from datetime import timezone, datetime
 from decimal import Decimal
 from functools import partial
 from typing import Optional
@@ -15,6 +16,7 @@ from tcore.models.enums import (
 from tcore.models.market import (
     Instrument, Ticker, Kline, OpenInterest, FundingRate, TradeHistory
 )
+from tcore.models.position import TradePosition
 from tcore.models.trading import (
     OrderReceipt, ExchangePosition, TradeOrder,
     TradeExecution, WalletBalance
@@ -409,12 +411,12 @@ class ByBitAPI:
         return [TradeOrder.from_api(item) for item in resp["result"].get("list", [])]
 
     async def load_executions(
-        self,
-        order_id: Optional[str] = None,
-        order_link_id: Optional[str] = None,
-        category: Category = Category.LINEAR,
-        max_retries: int = 3,
-        limit: int = 100
+            self,
+            order_id: Optional[str] = None,
+            order_link_id: Optional[str] = None,
+            category: Category = Category.LINEAR,
+            max_retries: int = 3,
+            limit: int = 100
     ) -> list[TradeExecution]:
         if bool(order_id) == bool(order_link_id):
             raise ValueError("Specify exactly one order identifier")
@@ -428,13 +430,25 @@ class ByBitAPI:
         else:
             params["orderLinkId"] = order_link_id
 
-        resp = await self._fetch_with_retry(
-            partial(self.session.get_executions, **params),
-            "Failed to load executions",
-            max_retries
-        )
+        executions = []
 
-        return [TradeExecution.from_api(item) for item in resp["result"].get("list", [])]
+        while True:
+            resp = await self._fetch_with_retry(
+                partial(self.session.get_executions, **params),
+                "Failed to load executions",
+                max_retries
+            )
+
+            data = resp["result"]
+            executions.extend(TradeExecution.from_api(item) for item in data.get("list", []))
+
+            cursor = data.get("nextPageCursor")
+            if not cursor:
+                break
+
+            params["cursor"] = cursor
+
+        return executions
 
     async def load_wallet_balance(
         self,
@@ -504,3 +518,51 @@ class ByBitAPI:
             params["cursor"] = cursor
 
         return result
+
+    async def load_position_closed_pnl(self, position: TradePosition) -> list[dict]:
+        start = position.opened_at or position.created_at
+        if start is None:
+            logger.error("Cannot load closed PnL: position has no creation time: %s", position.id)
+            return []
+
+        if start.tzinfo is None:
+            start = start.replace(tzinfo=timezone.utc)
+
+        start_time = int(start.timestamp() * 1000)
+        end_time = int(datetime.now(timezone.utc).timestamp() * 1000)
+        interval = 7 * 24 * 60 * 60 * 1000
+
+        close_side = OrderSide.SELL if position.side == OrderSide.BUY else OrderSide.BUY
+        records = {}
+
+        while start_time <= end_time:
+            window_end = min(start_time + interval, end_time)
+
+            items = await self.load_closed_pnl(
+                category=position.category,
+                symbol=position.symbol,
+                start_time=start_time,
+                end_time=window_end
+            )
+
+            for item in items:
+                if item.get("execType") != "Trade":
+                    continue
+                if item.get("symbol") != position.symbol:
+                    continue
+                if item.get("side") != close_side.value:
+                    continue
+
+                order_id = item.get("orderId")
+                if not order_id:
+                    continue
+
+                created_time = int(item.get("createdTime", 0))
+                if created_time < int(start.timestamp() * 1000):
+                    continue
+
+                records[order_id] = item
+
+            start_time = window_end + 1
+
+        return list(records.values())

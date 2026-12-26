@@ -92,18 +92,21 @@ class TradeOrder:
 
 @dataclass(slots=True)
 class TradeExecution:
-    execution_id: str               # ID исполнения
-    order_id: str                   # ID заявки
-    order_link_id: str              # Наш идентификатор заявки
+    execution_id: str
+    order_id: str
+    order_link_id: str
 
-    symbol: str                     # Торговый инструмент
-    side: OrderSide                 # BUY / SELL
+    symbol: str
+    side: OrderSide
 
-    price: Decimal                  # Цена исполнения
-    qty: Decimal                    # Исполненный объём
-    fee: Decimal                    # Комиссия
+    price: Decimal
+    qty: Decimal
+    closed_size: Decimal
+    fee: Decimal
+    realized_pnl: Decimal
 
-    timestamp: datetime             # Время исполнения
+    fee_currency: str
+    timestamp: datetime
 
     @classmethod
     def from_api(cls, data: dict) -> "TradeExecution":
@@ -115,7 +118,10 @@ class TradeExecution:
             side=OrderSide(data["side"]),
             price=Decimal(data["execPrice"]),
             qty=Decimal(data["execQty"]),
+            closed_size=Decimal(data.get("closedSize", "0")),
             fee=Decimal(data["execFee"]),
+            realized_pnl=Decimal(data.get("execPnl", "0")),
+            fee_currency=data.get("feeCurrency", ""),
             timestamp=datetime.fromtimestamp(int(data["execTime"]) / 1000, timezone.utc)
         )
 

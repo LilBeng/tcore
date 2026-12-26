@@ -110,10 +110,15 @@ class TradePositionDAO(Base):
 
     qty: Mapped[Decimal] = mapped_column(DecimalType(), nullable=False)
 
-    entry_price: Mapped[Optional[Decimal]] = mapped_column(DecimalType())
     stop_loss: Mapped[Optional[Decimal]] = mapped_column(DecimalType())
     take_profit: Mapped[Optional[Decimal]] = mapped_column(DecimalType())
+
+    entry_price: Mapped[Optional[Decimal]] = mapped_column(DecimalType())
     exit_price: Mapped[Optional[Decimal]] = mapped_column(DecimalType())
+    realized_pnl: Mapped[Optional[Decimal]] = mapped_column(DecimalType())
+    entry_fee: Mapped[Optional[Decimal]] = mapped_column(DecimalType())
+    exit_fee: Mapped[Optional[Decimal]] = mapped_column(DecimalType())
+    net_pnl: Mapped[Optional[Decimal]] = mapped_column(DecimalType())
 
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
     opened_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))

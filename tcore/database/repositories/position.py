@@ -1,4 +1,3 @@
-
 from datetime import datetime, timezone
 from typing import Optional, Any
 
@@ -25,10 +24,13 @@ class TradePositionRepository(object):
             position_idx=model.position_idx,
             status=model.status,
             qty=model.qty,
-            entry_price=model.entry_price,
             stop_loss=model.stop_loss,
             take_profit=model.take_profit,
+            entry_price=model.entry_price,
             exit_price=model.exit_price,
+            realized_pnl=model.realized_pnl,
+            entry_fee=model.entry_fee,
+            net_pnl=model.net_pnl,
             created_at=model.created_at,
             opened_at=model.opened_at,
             closed_at=model.closed_at,
@@ -47,10 +49,13 @@ class TradePositionRepository(object):
                     position_idx=position.position_idx,
                     status=position.status,
                     qty=position.qty,
-                    entry_price=position.entry_price,
                     stop_loss=position.stop_loss,
                     take_profit=position.take_profit,
-                    exit_price=position.exit_price
+                    entry_price=position.entry_price,
+                    exit_price=position.exit_price,
+                    realized_pnl=position.realized_pnl,
+                    entry_fee=position.entry_fee,
+                    net_pnl=position.net_pnl
                 )
 
                 session.add(model)
@@ -68,7 +73,7 @@ class TradePositionRepository(object):
             if model is None:
                 return None
 
-            return self._to_entity(model) # noqa
+            return self._to_entity(model)  # noqa
 
     async def get_active_positions(self, account_id: Optional[int] = None) -> list[TradePosition]:
         active_statuses = (
@@ -121,14 +126,16 @@ class TradePositionRepository(object):
         allowed_fields = {
             "status",
             "qty",
+            "stop_loss",
+            "take_profit",
             "entry_price",
             "stop_loss",
             "take_profit",
+            "entry_price",
             "exit_price",
-            "entry_order_id",
-            "exit_order_id",
-            "entry_order_link_id",
-            "exit_order_link_id",
+            "realized_pnl",
+            "entry_fee",
+            "net_pnl",
             "opened_at",
             "closed_at"
         }
@@ -153,6 +160,6 @@ class TradePositionRepository(object):
                 await session.flush()
                 await session.refresh(model)
 
-                result = self._to_entity(model) # noqa
+                result = self._to_entity(model)  # noqa
 
             return result
