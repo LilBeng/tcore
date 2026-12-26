@@ -22,7 +22,6 @@ class OrderReceipt:
 @dataclass(slots=True)
 class ExchangePosition:
     symbol: str                             # Торговый инструмент
-    category: Category                      # Категория рынка
     side: Optional[OrderSide]               # Направление позиции
     position_idx: PositionIdx               # Индекс позиции Bybit
 
@@ -40,7 +39,6 @@ class ExchangePosition:
     def from_api(cls, data: dict) -> "ExchangePosition":
         return cls(
             symbol=data["symbol"],
-            category=Category(data["category"]),
             side=OrderSide(data["side"]) if data.get("side") else None,
             position_idx=PositionIdx(int(data["positionIdx"])),
             qty=Decimal(data["size"]),
@@ -87,6 +85,37 @@ class TradeOrder:
             reduce_only=bool(data["reduceOnly"]),
             created_at=datetime.fromtimestamp(int(data["createdTime"]) / 1000, timezone.utc),
             updated_at=datetime.fromtimestamp(int(data["updatedTime"]) / 1000, timezone.utc)
+        )
+
+
+@dataclass(slots=True)
+class ClosedPnL:
+    order_id: str
+    symbol: str
+    side: OrderSide
+    closed_size: Decimal
+    closed_pnl: Decimal
+    open_fee: Decimal
+    close_fee: Decimal
+    created_at: datetime
+    updated_at: datetime
+
+    @classmethod
+    def from_api(cls, data: dict) -> "ClosedPnL":
+        return cls(
+            order_id=data["orderId"],
+            symbol=data["symbol"],
+            side=OrderSide(data["side"]),
+            closed_size=Decimal(data["closedSize"]),
+            closed_pnl=Decimal(data["closedPnl"]),
+            open_fee=Decimal(data.get("openFee", "0")),
+            close_fee=Decimal(data.get("closeFee", "0")),
+            created_at=datetime.fromtimestamp(
+                int(data["createdTime"]) / 1000, timezone.utc
+            ),
+            updated_at=datetime.fromtimestamp(
+                int(data["updatedTime"]) / 1000, timezone.utc
+            )
         )
 
 

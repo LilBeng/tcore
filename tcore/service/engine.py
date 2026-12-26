@@ -49,6 +49,8 @@ class TradingEngine(object):
 
         for strategy in strategies:
             assert config.interval <= strategy.interval
+            if strategy.position_idx != PositionIdx.ONE_WAY:
+                raise ValueError(f"Only One-Way Mode is supported: strategy={type(strategy).__name__}")
 
         self._coins: dict[str, Coin] = {}
 
@@ -113,6 +115,10 @@ class TradingEngine(object):
 
         # Event loop
         self._loop: Optional[asyncio.AbstractEventLoop] = None
+
+        # Position close reconciliation
+        self._position_close_locks: dict[str, asyncio.Lock] = {}
+        self._position_close_tasks: dict[str, asyncio.Task] = {}
 
         # Flag
         self._running = False
@@ -228,7 +234,6 @@ class TradingEngine(object):
     def _create_public_connection(self, symbols: list[str]) -> WebSocket:
         ws = WebSocket(
             testnet=self._config.trading_mode == TradingMode.TESTNET,
-            demo=self._config.trading_mode == TradingMode.DEMO,
             channel_type=self._config.category.value
         )
 
@@ -298,7 +303,7 @@ class TradingEngine(object):
 
             symbol = item["symbol"]
             position_idx = PositionIdx(int(item.get("positionIdx", 0)))
-            size = Decimal(item.get("size", "0"))
+            size = Decimal(item.get("size") or "0")
 
             positions = await self._trade_data_service.get_active_positions(account_id)
             position = next((p for p in positions if p.symbol == symbol and p.position_idx == position_idx), None)
@@ -307,37 +312,91 @@ class TradingEngine(object):
 
             if size > 0:
                 became_open = position.status in (TradeStatus.OPENING, TradeStatus.UNKNOWN)
+                values = {"qty": size}
 
-                values = {
-                    "qty": size,
-                    "entry_price": Decimal(item["avgPrice"]) if item.get("avgPrice") else position.entry_price,
-                    "stop_loss": Decimal(item["stopLoss"]) if item.get("stopLoss") else None,
-                    "take_profit": Decimal(item["takeProfit"]) if item.get("takeProfit") else None
-                }
+                if item.get("avgPrice"):
+                    values["entry_price"] = Decimal(item["avgPrice"])
+
+                if item.get("stopLoss") not in (None, "", "0"):
+                    values["stop_loss"] = Decimal(item["stopLoss"])
+                if item.get("takeProfit") not in (None, "", "0"):
+                    values["take_profit"] = Decimal(item["takeProfit"])
 
                 if became_open:
                     values["status"] = TradeStatus.OPEN
-                    open_time = int(item.get("createdTime") or item.get("updatedTime") or 0)
+                    open_time = int(item.get("createdTime") or 0)
                     values["opened_at"] = (
                         datetime.fromtimestamp(open_time / 1000, timezone.utc)
-                        if open_time else datetime.now(timezone.utc)
+                        if open_time else position.opened_at or position.created_at
                     )
 
                 position = await self._trade_data_service.update_position(position.id, **values)
 
                 if became_open:
                     logger.info("Position opened: account=%s symbol=%s", account_id, symbol)
-
                     await self.event.send_async(
-                        sender=self.__class__.__name__,
+                        self.__class__.__name__,
                         event=EventCode.OPEN,
                         position=position
                     )
-
                 continue
 
-            if position.status in (TradeStatus.OPEN, TradeStatus.CLOSING):
-                await self._mark_position_closed(position)
+            if position.status in (
+                TradeStatus.OPENING,
+                TradeStatus.OPEN,
+                TradeStatus.CLOSING,
+                TradeStatus.UNKNOWN
+            ):
+                self._schedule_position_close(position)
+
+    def _schedule_position_close(self, position: TradePosition) -> None:
+        task = self._position_close_tasks.get(position.id)
+        if task is not None and not task.done():
+            return
+
+        if not self._running:
+            return
+
+        task = asyncio.create_task(
+            self._retry_position_close(position.id, position.account_id, position.symbol, position.position_idx),
+            name=f"position-close-{position.id}"
+        )
+        self._position_close_tasks[position.id] = task
+
+    async def _retry_position_close(
+        self,
+        position_id: str,
+        account_id: int,
+        symbol: str,
+        position_idx: PositionIdx
+    ) -> None:
+        delay = 2
+        try:
+            while self._running:
+                positions = await self._trade_data_service.get_active_positions(account_id)
+                position = next(
+                    (p for p in positions if p.id == position_id and p.symbol == symbol and p.position_idx == position_idx),
+                    None
+                )
+                if position is None:
+                    return
+
+                try:
+                    if await self._mark_position_closed(position):
+                        return
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    logger.exception(
+                        "Position close reconciliation failed: account=%s symbol=%s position=%s",
+                        account_id, symbol, position_id
+                    )
+
+                await asyncio.sleep(delay)
+                delay = min(delay * 2, 30)
+        finally:
+            if self._position_close_tasks.get(position_id) is asyncio.current_task():
+                self._position_close_tasks.pop(position_id, None) # noqa
 
     def _process_trade(self, msg: dict) -> None:
         topic = msg.get("topic", "")
@@ -503,7 +562,6 @@ class TradingEngine(object):
                 symbol=symbol,
                 position_idx=strategy.position_idx
             )
-
             if active_position is not None:
                 continue
 
@@ -529,27 +587,6 @@ class TradingEngine(object):
 
             # Генерируем единый ID позиции и заявки Bybit.
             position_id = uuid.uuid4().hex
-
-            # Сначала сохраняем позицию в БД.
-            position = TradePosition(
-                id=position_id,
-                account_id=account_id,
-                symbol=symbol,
-                category=self._config.category,
-                side=side,
-                position_idx=strategy.position_idx,
-                status=TradeStatus.OPENING,
-                stop_loss=stop_loss,
-                take_profit=take_profit,
-                qty=qty
-            )
-
-            try:
-                await self._trade_data_service.add_position(position)
-
-            except Exception: # noqa
-                logger.exception("[%s] Failed to create position: account=%s", symbol, account_id,)
-                continue
 
             logger.info(
                 "[%s] Sending market order: side=%s qty=%s "
@@ -577,10 +614,30 @@ class TradingEngine(object):
                     take_profit=take_profit,
                 )
 
-            except Exception: # noqa
-                logger.exception("[%s] Market order submission failed: account=%s", symbol, account_id)
+                # Сохраняем позицию в БД.
+                position = TradePosition(
+                    id=position_id,
+                    account_id=account_id,
+                    symbol=symbol,
+                    category=self._config.category,
+                    side=side,
+                    position_idx=strategy.position_idx,
+                    status=TradeStatus.OPENING,
+                    stop_loss=stop_loss,
+                    take_profit=take_profit,
+                    qty=qty
+                )
 
-                await self._trade_data_service.update_position(position_id, status=TradeStatus.UNKNOWN)
+                try:
+                    await self._trade_data_service.add_position(position)
+
+                except Exception:  # noqa
+                    logger.error("[%s] Failed to create position: account=%s", symbol, account_id)
+                    continue
+
+            except Exception: # noqa
+                logger.error("[%s] Market order submission failed: account=%s", symbol, account_id)
+
                 continue
 
             if receipt is None:
@@ -591,7 +648,6 @@ class TradingEngine(object):
                     account_id
                 )
 
-                await self._trade_data_service.update_position(position_id, status=TradeStatus.UNKNOWN)
                 continue
 
             logger.info(
@@ -1051,21 +1107,15 @@ class TradingEngine(object):
 
         exchange_positions = await api.load_positions(category=self._config.category)
         positions = await self._trade_data_service.get_active_positions(account_id)
-
-        exchange_map = {(position.symbol, position.position_idx): position for position in exchange_positions}
-        local_keys = {(position.symbol, position.position_idx) for position in positions}
+        exchange_map = {(p.symbol, p.position_idx): p for p in exchange_positions}
+        local_keys = {(p.symbol, p.position_idx) for p in positions}
 
         for key, exchange_position in exchange_map.items():
             if key not in local_keys:
                 logger.error(
-                    "Unknown exchange position detected: account_id=%s, symbol=%s, "
-                    "side=%s, qty=%s, entry_price=%s, position_idx=%s.",
-                    account_id,
-                    exchange_position.symbol,
-                    exchange_position.side,
-                    exchange_position.qty,
-                    exchange_position.entry_price,
-                    exchange_position.position_idx
+                    "Unknown exchange position detected: account_id=%s symbol=%s side=%s qty=%s entry_price=%s position_idx=%s",
+                    account_id, exchange_position.symbol, exchange_position.side,
+                    exchange_position.qty, exchange_position.entry_price, exchange_position.position_idx
                 )
 
         for position in positions:
@@ -1073,19 +1123,16 @@ class TradingEngine(object):
 
             if exchange_position is not None:
                 became_open = position.status in (TradeStatus.OPENING, TradeStatus.UNKNOWN)
-
                 values = {
                     "qty": exchange_position.qty,
                     "entry_price": exchange_position.entry_price,
                     "stop_loss": exchange_position.stop_loss,
                     "take_profit": exchange_position.take_profit
                 }
-
                 if became_open:
                     values["status"] = TradeStatus.OPEN
 
                 changed = any(getattr(position, key) != value for key, value in values.items())
-
                 if changed:
                     position = await self._trade_data_service.update_position(position.id, **values)
 
@@ -1094,55 +1141,32 @@ class TradingEngine(object):
                         "Position restored: account=%s symbol=%s side=%s qty=%s",
                         account_id, position.symbol, position.side.value, position.qty
                     )
-
                     await self.event.send_async(
-                        sender=self.__class__.__name__,
+                        self.__class__.__name__,
                         event=EventCode.OPEN,
                         position=position
                     )
-
                 continue
 
             if position.status in (TradeStatus.OPEN, TradeStatus.CLOSING):
-
-                records = await api.load_position_closed_pnl(position)
-
-                if not await self._mark_position_closed(position, records):
-                    logger.warning(
-                        "Position is absent on exchange, but closed PnL is not confirmed: "
-                        "account=%s symbol=%s status=%s",
-                        account_id, position.symbol, position.status.name
-                    )
-
+                if not await self._mark_position_closed(position):
+                    self._schedule_position_close(position)
                 continue
 
-            # OPENING / UNKNOWN: выясняем результат входной заявки.
-            orders = await api.load_order_history(
-                category=position.category,
-                order_link_id=position.id
-            )
-
+            # OPENING / UNKNOWN: determine whether the entry order was filled.
+            orders = await api.load_order_history(category=position.category, order_link_id=position.id)
             order = next((item for item in orders if item.order_link_id == position.id), None)
 
             if order is None or not order.status.is_closed:
                 continue
 
             if order.executed_qty > 0:
-                records = await api.load_position_closed_pnl(position)
-
-                if not await self._mark_position_closed(position, records):
-                    logger.warning(
-                        "Entry order was executed, but closed PnL is not confirmed: "
-                        "account=%s symbol=%s",
-                        account_id, position.symbol
-                    )
+                if not await self._mark_position_closed(position):
+                    self._schedule_position_close(position)
             else:
-                position = await self._trade_data_service.update_position(
-                    position.id,
-                    status=TradeStatus.CLOSED,
-                    closed_at=datetime.now(timezone.utc)
+                await self._trade_data_service.update_position(
+                    position.id, status=TradeStatus.CLOSED, closed_at=datetime.now(timezone.utc)
                 )
-
                 logger.info(
                     "Entry order finished without execution: account=%s symbol=%s status=%s",
                     account_id, position.symbol, order.status
@@ -1150,118 +1174,192 @@ class TradingEngine(object):
 
         logger.info("Account positions synchronized: account=%s", account_id)
 
-    async def _mark_position_closed(self, position: TradePosition, records: Optional[list[dict]] = None) -> bool:
-        if position.status not in (TradeStatus.OPEN, TradeStatus.CLOSING):
-            return position.status == TradeStatus.CLOSED
+    async def _mark_position_closed(self, position: TradePosition) -> bool:
+        lock = self._position_close_locks.setdefault(position.id, asyncio.Lock())
 
-        api = self._account_connections.get(position.account_id)
-        if api is None:
-            logger.error("Cannot finalize position: API connection not found: %s", position.id)
-            return False
+        async with lock:
+            positions = await self._trade_data_service.get_active_positions(position.account_id)
+            current = next((p for p in positions if p.id == position.id), None)
 
-        if records is None:
+            if current is None:
+                return True
+
+            position = current
+
+            if position.status not in (
+                    TradeStatus.OPENING,
+                    TradeStatus.OPEN,
+                    TradeStatus.CLOSING,
+                    TradeStatus.UNKNOWN
+            ):
+                return position.status == TradeStatus.CLOSED
+
+            api = self._account_connections.get(position.account_id)
+            if api is None:
+                logger.error(
+                    "Cannot finalize position: API connection not found: %s",
+                    position.id
+                )
+                return False
+
+            # Verify that the position is actually closed on the exchange.
+            exchange_positions = await api.load_positions(category=position.category)
+            exchange_position = next(
+                (
+                    item for item in exchange_positions
+                    if item.symbol == position.symbol and item.position_idx == position.position_idx and item.qty > 0
+                ),
+                None
+            )
+
+            if exchange_position is not None:
+                return False
+
             records = await api.load_position_closed_pnl(position)
 
-        close_side = OrderSide.SELL if position.side == OrderSide.BUY else OrderSide.BUY
+            records_by_order = {}
 
-        records = [
-            item for item in records
-            if (
-                    item.get("symbol") == position.symbol
-                    and item.get("side") == close_side.value
-                    and item.get("execType") == "Trade"
-                    and item.get("orderId")
-            )
-        ]
-
-        if not records:
-            return False
-
-        executions = {}
-        expected_qty = Decimal("0")
-        entry_fee = Decimal("0")
-        exit_fee = Decimal("0")
-        net_pnl = Decimal("0")
-        closed_at = None
-
-        for record in records:
-            order_id = record["orderId"]
-            expected_qty += Decimal(record.get("closedSize", "0"))
-            entry_fee += Decimal(record.get("openFee", "0"))
-            exit_fee += Decimal(record.get("closeFee", "0"))
-            net_pnl += Decimal(record.get("closedPnl", "0"))
-
-            updated_time = int(record.get("updatedTime", "0"))
-            if updated_time:
-                timestamp = datetime.fromtimestamp(updated_time / 1000, timezone.utc)
-                if closed_at is None or timestamp > closed_at:
-                    closed_at = timestamp
-
-            order_executions = await api.load_executions(
-                order_id=order_id,
-                category=position.category
-            )
-
-            for execution in order_executions:
-                if execution.execution_id in executions:
+            for item in records:
+                if item.symbol != position.symbol:
                     continue
-                if execution.symbol != position.symbol or execution.side != close_side:
+                if item.side != (OrderSide.SELL if position.side == OrderSide.BUY else OrderSide.BUY):
                     continue
-                if execution.closed_size <= 0:
+                if item.closed_size <= 0:
                     continue
 
-                executions[execution.execution_id] = execution
+                records_by_order[item.order_id] = item
 
-        if not executions:
-            logger.warning("Closing executions not available yet: %s", position.id)
-            return False
+            if not records_by_order:
+                return False
 
-        closed_qty = sum(
-            (execution.closed_size for execution in executions.values()),
-            Decimal("0")
-        )
-
-        if closed_qty != expected_qty:
-            logger.warning(
-                "Incomplete closing executions for %s: executions=%s, closed_pnl=%s",
-                position.id, closed_qty, expected_qty
+            expected_qty = sum(
+                (item.closed_size for item in records_by_order.values()),
+                Decimal("0")
             )
-            return False
 
-        exit_value = sum((execution.price * execution.closed_size for execution in executions.values()), Decimal("0"))
-        realized_pnl = sum((execution.realized_pnl for execution in executions.values()), Decimal("0"))
+            entry_fee = sum(
+                (item.open_fee for item in records_by_order.values()),
+                Decimal("0")
+            )
 
-        exit_price = exit_value / closed_qty
+            exit_fee = sum(
+                (item.close_fee for item in records_by_order.values()),
+                Decimal("0")
+            )
 
-        for execution in executions.values():
-            if closed_at is None or execution.timestamp > closed_at:
-                closed_at = execution.timestamp
+            net_pnl = sum(
+                (item.closed_pnl for item in records_by_order.values()),
+                Decimal("0")
+            )
 
-        position = await self._trade_data_service.update_position(
-            position.id,
-            status=TradeStatus.CLOSED,
-            exit_price=exit_price,
-            realized_pnl=realized_pnl,
-            entry_fee=entry_fee,
-            exit_fee=exit_fee,
-            net_pnl=net_pnl,
-            closed_at=closed_at or datetime.now(timezone.utc)
-        )
+            close_side = (
+                OrderSide.SELL if position.side == OrderSide.BUY else OrderSide.BUY
+            )
 
-        logger.info(
-            "Position closed: account=%s symbol=%s side=%s qty=%s exit_price=%s "
-            "realized_pnl=%s entry_fee=%s exit_fee=%s net_pnl=%s",
-            position.account_id, position.symbol, position.side.value,
-            closed_qty, exit_price, realized_pnl, entry_fee, exit_fee, net_pnl
-        )
+            executions = {}
+            closed_at = None
 
-        await self.event.send_async(
-            sender=self.__class__.__name__,
-            event=EventCode.CLOSE,
-            position=position
-        )
+            for order_id in records_by_order:
+                order_executions = await api.load_executions(
+                    order_id=order_id,
+                    category=position.category
+                )
 
-        return True
+                for execution in order_executions:
+                    if execution.execution_id in executions:
+                        continue
+                    if execution.symbol != position.symbol:
+                        continue
+                    if execution.side != close_side:
+                        continue
+                    if execution.closed_size <= 0:
+                        continue
+
+                    executions[execution.execution_id] = execution
+
+                    if closed_at is None or execution.timestamp > closed_at:
+                        closed_at = execution.timestamp
+
+            if not executions:
+                logger.warning(
+                    "Closing executions not available yet: %s",
+                    position.id
+                )
+                return False
+
+            closed_qty = sum(
+                (execution.closed_size for execution in executions.values()),
+                Decimal("0")
+            )
+
+            if closed_qty != expected_qty:
+                logger.warning(
+                    "Incomplete closing executions for %s: executions=%s closed_pnl=%s",
+                    position.id,
+                    closed_qty,
+                    expected_qty
+                )
+                return False
+
+            exit_value = sum(
+                (
+                    execution.price * execution.closed_size
+                    for execution in executions.values()
+                ),
+                Decimal("0")
+            )
+
+            realized_pnl = sum(
+                (execution.realized_pnl for execution in executions.values()),
+                Decimal("0")
+            )
+
+            exit_price = exit_value / closed_qty
+
+            updated_position = await self._trade_data_service.update_position(
+                position.id,
+                status=TradeStatus.CLOSED,
+                qty=closed_qty,
+                exit_price=exit_price,
+                realized_pnl=realized_pnl,
+                entry_fee=entry_fee,
+                exit_fee=exit_fee,
+                net_pnl=net_pnl,
+                closed_at=closed_at or datetime.now(timezone.utc)
+            )
+
+            if updated_position is None:
+                logger.error(
+                    "Failed to update closed position in DB: %s",
+                    position.id
+                )
+                return False
+
+            logger.info(
+                "Position closed: account=%s symbol=%s side=%s qty=%s "
+                "exit_price=%s realized_pnl=%s net_pnl=%s",
+                updated_position.account_id,
+                updated_position.symbol,
+                updated_position.side.value,
+                closed_qty,
+                exit_price,
+                realized_pnl,
+                net_pnl
+            )
+
+            try:
+                await self.event.send_async(
+                    self.__class__.__name__,
+                    event=EventCode.CLOSE,
+                    position=updated_position
+                )
+            except Exception:
+                logger.exception(
+                    "Position closed but CLOSE event failed: position=%s",
+                    position.id
+                )
+
+            return True
 
     def handle_trade(self, msg: dict) -> None:
         self._enqueue(self._market_queue, EventType.TRADE, msg)
@@ -1437,16 +1535,19 @@ class TradingEngine(object):
 
                 return None
 
-    async def create_account(self, account: TradeAccount) -> None:
+    async def create_account(self, account: TradeAccount) -> bool:
+        if await self._trade_data_service.get_account(account.id):
+            return False
+
         account = await self._trade_data_service.add_account(account)
 
         if not self._running:
-            return None
+            return True
 
         await self._add_account_data(account)
 
         if not account.api_key or not account.api_secret:
-            return None
+            return True
 
         try:
             await self._connect_private_account(account.id)
@@ -1458,6 +1559,8 @@ class TradingEngine(object):
 
             logger.exception("Failed to connect new account: account=%s", account.id)
 
+        return True
+
     async def update_account(self, account: TradeAccount) -> bool:
         accounts = await self._trade_data_service.get_accounts()
         current = next((item for item in accounts if item.id == account.id), None)
@@ -1467,23 +1570,9 @@ class TradingEngine(object):
 
         positions = await self._trade_data_service.get_active_positions(account.id)
 
-        same_settings = (
-                current.trading_mode == account.trading_mode
-                and current.api_key == account.api_key
-                and current.api_secret == account.api_secret
-                and current.risk_percent == account.risk_percent
-                and current.max_position_percent == account.max_position_percent
-                and current.max_open_positions == account.max_open_positions
-        )
+        keys_changed = current.api_key != account.api_key or current.api_secret != account.api_secret
 
-        # Активный аккаунт можно только деактивировать, не меняя его параметры.
-        deactivation_only = current.is_active and not account.is_active and same_settings
-
-        if current.is_active and not deactivation_only:
-            return False
-
-        # При наличии позиций разрешаем только деактивацию аккаунта.
-        if positions and not deactivation_only:
+        if positions and keys_changed:
             return False
 
         await self._trade_data_service.update_account(account)
@@ -1491,9 +1580,8 @@ class TradingEngine(object):
         if not self._running:
             return True
 
-        # При простой деактивации оставляем API и WebSocket:
-        # они нужны для сопровождения уже открытых позиций.
-        if deactivation_only:
+        # Если ключи не изменились, обновляем настройки без переподключения.
+        if not keys_changed:
             self._accounts[account.id] = account
             return True
 
@@ -1501,7 +1589,7 @@ class TradingEngine(object):
         if old_ws is not None:
             try:
                 await asyncio.to_thread(old_ws.exit)
-            except Exception: # noqa
+            except Exception:  # noqa
                 logger.exception("Error closing private WebSocket: account=%s", account.id)
 
         self._private_ws_down_since.pop(account.id, None)
@@ -1513,11 +1601,9 @@ class TradingEngine(object):
             try:
                 await self._connect_private_account(account.id)
                 await self._sync_account_positions(account.id)
-
-            except Exception: # noqa
+            except Exception:  # noqa
                 self._private_ws_down_since.setdefault(account.id, time.monotonic())
                 self._private_ws_retry_after[account.id] = time.monotonic() + self._config.ws_retry_delay
-
                 logger.exception("Failed to update private connection: account=%s", account.id)
 
         return True
@@ -1703,6 +1789,13 @@ class TradingEngine(object):
         logger.info("Stopping market data stream...")
 
         self._running = False
+
+        close_tasks = list(self._position_close_tasks.values())
+        for task in close_tasks:
+            task.cancel()
+        if close_tasks:
+            await asyncio.gather(*close_tasks, return_exceptions=True)
+        self._position_close_tasks.clear()
 
         # Останавливаем приватный watchdog.
         if self._private_connection_monitor_task is not None:

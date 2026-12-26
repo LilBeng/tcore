@@ -168,4 +168,4 @@ class Strategy(BaseStrategy):
         self._tracking: set[str] = set()
 
     def execute(self, snapshot: CoinSnapshot) -> EventCode:
-        return EventCode.WAITING
+        return EventCode.OPEN

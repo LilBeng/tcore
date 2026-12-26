@@ -22,7 +22,7 @@ class EngineConfig(object):
     position_interval: int = 30                     # Максимальное время обновления позиций (сек.)
 
     # Bybit
-    trading_mode = TradingMode.LIVE                 # Режим торговли
+    trading_mode = TradingMode.DEMO                 # Режим торговли
     category: Category = Category.LINEAR            # Категория рынка Bybit
     interval: MarketInterval = MarketInterval.M5    # Интервал данных
     max_subscribe_size: int = 50                    # Максимальное количество символов в одном WebSocket-подключении

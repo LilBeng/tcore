@@ -135,6 +135,7 @@ class TradePositionRepository(object):
             "exit_price",
             "realized_pnl",
             "entry_fee",
+            "exit_fee",
             "net_pnl",
             "opened_at",
             "closed_at"

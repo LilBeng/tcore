@@ -19,7 +19,7 @@ from tcore.models.market import (
 from tcore.models.position import TradePosition
 from tcore.models.trading import (
     OrderReceipt, ExchangePosition, TradeOrder,
-    TradeExecution, WalletBalance
+    TradeExecution, WalletBalance, ClosedPnL
 )
 
 logger = logging.getLogger(__name__)
@@ -473,24 +473,30 @@ class ByBitAPI:
         return WalletBalance.from_api(accounts[0])
 
     async def load_closed_pnl(
-        self,
-        category: Category = Category.LINEAR,
-        symbol: Optional[str] = None,
-        start_time: Optional[int] = None,
-        end_time: Optional[int] = None,
-        limit: int = 100,
-        max_retries: int = 3
-    ) -> list[dict]:
+            self,
+            category: Category = Category.LINEAR,
+            symbol: Optional[str] = None,
+            start_time: Optional[int] = None,
+            end_time: Optional[int] = None,
+            limit: int = 100,
+            max_retries: int = 3
+    ) -> list[ClosedPnL]:
         if category not in (Category.LINEAR, Category.INVERSE):
             raise ValueError("Closed PnL is supported only for LINEAR and INVERSE")
 
-        if start_time is not None and end_time is not None and end_time < start_time:
-            raise ValueError("end_time must be greater than or equal to start_time")
+        if limit <= 0:
+            raise ValueError("limit must be greater than zero")
 
-        if start_time is not None and end_time is not None and (end_time - start_time) > 7 * 24 * 60 * 60 * 1000: # noqa
-            raise ValueError("Time range must not exceed 7 days")
+        if start_time is not None and end_time is not None:
+            if end_time < start_time:
+                raise ValueError("end_time must be greater than or equal to start_time")
+            if end_time - start_time > 7 * 24 * 60 * 60 * 1000:
+                raise ValueError("Time range must not exceed 7 days")
 
-        params = {"category": category.value, "limit": min(100, limit)}
+        params = {
+            "category": category.value,
+            "limit": min(100, limit)
+        }
 
         if symbol is not None:
             params["symbol"] = symbol
@@ -499,7 +505,7 @@ class ByBitAPI:
         if end_time is not None:
             params["endTime"] = end_time
 
-        result = []
+        records = []
 
         while True:
             resp = await self._fetch_with_retry(
@@ -509,7 +515,12 @@ class ByBitAPI:
             )
 
             data = resp["result"]
-            result.extend(data.get("list", []))
+
+            records.extend(
+                ClosedPnL.from_api(item)
+                for item in data.get("list", [])
+                if item.get("execType") == "Trade"
+            )
 
             cursor = data.get("nextPageCursor")
             if not cursor:
@@ -517,10 +528,11 @@ class ByBitAPI:
 
             params["cursor"] = cursor
 
-        return result
+        return records
 
-    async def load_position_closed_pnl(self, position: TradePosition) -> list[dict]:
+    async def load_position_closed_pnl(self, position: TradePosition) -> list[ClosedPnL]:
         start = position.opened_at or position.created_at
+
         if start is None:
             logger.error("Cannot load closed PnL: position has no creation time: %s", position.id)
             return []
@@ -533,6 +545,7 @@ class ByBitAPI:
         interval = 7 * 24 * 60 * 60 * 1000
 
         close_side = OrderSide.SELL if position.side == OrderSide.BUY else OrderSide.BUY
+
         records = {}
 
         while start_time <= end_time:
@@ -546,22 +559,16 @@ class ByBitAPI:
             )
 
             for item in items:
-                if item.get("execType") != "Trade":
+                if item.symbol != position.symbol:
                     continue
-                if item.get("symbol") != position.symbol:
+                if item.side != close_side:
                     continue
-                if item.get("side") != close_side.value:
+                if item.closed_size <= 0:
                     continue
-
-                order_id = item.get("orderId")
-                if not order_id:
+                if item.created_at < start:
                     continue
 
-                created_time = int(item.get("createdTime", 0))
-                if created_time < int(start.timestamp() * 1000):
-                    continue
-
-                records[order_id] = item
+                records[item.order_id] = item
 
             start_time = window_end + 1
 
