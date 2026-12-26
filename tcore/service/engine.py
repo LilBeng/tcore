@@ -314,11 +314,7 @@ class TradingEngine(object):
                     values["take_profit"] = Decimal(item["takeProfit"])
 
                 values["status"] = TradeStatus.OPEN
-                open_time = int(item.get("createdTime") or 0)
-                values["opened_at"] = (
-                        datetime.fromtimestamp(open_time / 1000, timezone.utc)
-                        if open_time else position.opened_at or position.created_at
-                    )
+                values["opened_at"] = datetime.fromtimestamp(int(item.get("openTime")) / 1000, timezone.utc)
 
                 await self._trade_data_service.update_position(position.id, **values)
 
@@ -334,33 +330,24 @@ class TradingEngine(object):
 
     def _schedule_position_close(self, position: TradePosition) -> None:
         task = self._position_close_tasks.get(position.id)
+
         if task is not None and not task.done():
             return
 
         if not self._running:
             return
 
-        task = asyncio.create_task(
-            self._retry_position_close(position.id, position.account_id, position.symbol, position.position_idx),
+        self._position_close_tasks[position.id] = asyncio.create_task(
+            self._retry_position_close(position.id, position.account_id),
             name=f"position-close-{position.id}"
         )
-        self._position_close_tasks[position.id] = task
 
-    async def _retry_position_close(
-        self,
-        position_id: str,
-        account_id: int,
-        symbol: str,
-        position_idx: PositionIdx
-    ) -> None:
-        delay = 2
+    async def _retry_position_close(self, position_id: str, account_id: int, delay: int = 2) -> None:
         try:
             while self._running:
                 positions = await self._trade_data_service.get_active_positions(account_id)
-                position = next(
-                    (p for p in positions if p.id == position_id and p.symbol == symbol and p.position_idx == position_idx),
-                    None
-                )
+                position = next((p for p in positions if p.id == position_id), None)
+
                 if position is None:
                     return
 
@@ -369,10 +356,10 @@ class TradingEngine(object):
                         return
                 except asyncio.CancelledError:
                     raise
-                except Exception:
+                except Exception: # noqa
                     logger.exception(
-                        "Position close reconciliation failed: account=%s symbol=%s position=%s",
-                        account_id, symbol, position_id
+                        "Position close reconciliation failed: account=%s position=%s",
+                        account_id, position_id
                     )
 
                 await asyncio.sleep(delay)
