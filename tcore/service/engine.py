@@ -50,6 +50,7 @@ class TradingEngine(object):
             assert config.interval <= strategy.interval
 
         self._coins: dict[str, Coin] = {}
+
         self._states: dict[str, PeriodState] = {}
 
         self._accounts: dict[int, TradeAccount] = {}
@@ -332,9 +333,7 @@ class TradingEngine(object):
                 changed = any(getattr(position, key) != value for key, value in values.items())
 
                 if changed:
-                    await self._trade_data_service.update_position(position.id, **values)
-                    for key, value in values.items():
-                        setattr(position, key, value)
+                    position = await self._trade_data_service.update_position(position.id, **values)
 
                 if became_open:
                     logger.info(
@@ -1431,7 +1430,6 @@ class TradingEngine(object):
             return True
 
         old_ws = self._private_connections.pop(account.id, None)
-
         if old_ws is not None:
             try:
                 await asyncio.to_thread(old_ws.exit)
