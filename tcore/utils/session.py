@@ -25,3 +25,4 @@ class Session(HTTP):
 
         self.client.mount("https://api.bybit.com", adapter)
         self.client.mount("https://api-testnet.bybit.com", adapter)
+        self.client.mount("https://api-demo.bybit.com", adapter)

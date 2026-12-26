@@ -3,7 +3,6 @@ import logging
 import time
 import uuid
 from collections import defaultdict
-from concurrent.futures.thread import ThreadPoolExecutor
 from datetime import datetime, timezone, timedelta
 from decimal import Decimal, ROUND_DOWN, ROUND_UP
 from functools import partial
@@ -48,7 +47,8 @@ class TradingEngine(object):
         self._strategies = strategies
 
         for strategy in strategies:
-            assert config.interval <= strategy.interval
+            if not (config.interval <= strategy.interval):
+                raise ValueError(f"Interval not correct: strategy={type(strategy).__name__}")
             if strategy.position_idx != PositionIdx.ONE_WAY:
                 raise ValueError(f"Only One-Way Mode is supported: strategy={type(strategy).__name__}")
 
@@ -69,28 +69,30 @@ class TradingEngine(object):
             flush_interval=self._config.flush_interval
         )
 
-        self._trade_data_service = TradeDataService(self._config.trading_url)
+        self._trade_data_service = TradeDataService(
+            url=self._config.trading_url
+        )
 
-        self._api = ByBitAPI(
+        self._public_api = ByBitAPI(
             Session(
                 pool_connections=self._config.pool_connections,
                 pool_maxsize=self._config.pool_maxsize,
                 max_retries=self._config.max_retries,
                 backoff_factor=self._config.backoff_factor,
-                testnet=self._config.trading_mode == TradingMode.TESTNET,
-                demo=self._config.trading_mode == TradingMode.DEMO
+                testnet=self._config.public_trading_mode == TradingMode.TESTNET,
+                demo=self._config.public_trading_mode == TradingMode.DEMO
             )
         )
 
         # Queues
-        self._market_queue: asyncio.Queue[Optional[tuple[EventType, dict]]] = asyncio.Queue()
-        self._snapshot_queue: asyncio.Queue[Optional[CoinSnapshot]] = asyncio.Queue()
+        self._public_queue: asyncio.Queue[Optional[tuple[EventType, dict]]] = asyncio.Queue()
         self._private_queue: asyncio.Queue[Optional[tuple[PrivateEventType, int, dict]]] = asyncio.Queue()
+        self._snapshot_queue: asyncio.Queue[Optional[CoinSnapshot]] = asyncio.Queue()
 
         # Workers
         self._market_data_task: Optional[asyncio.Task] = None
         self._strategy_executor_task: Optional[asyncio.Task] = None
-        self._instruments_updater_task: Optional[asyncio.Task] = None
+        self._instruments_monitor_task: Optional[asyncio.Task] = None
         self._public_connection_monitor_task: Optional[asyncio.Task] = None
         self._private_connection_monitor_task: Optional[asyncio.Task] = None
         self._position_monitor_task: Optional[asyncio.Task] = None
@@ -110,9 +112,6 @@ class TradingEngine(object):
         self._private_ws_down_since: dict[int, float] = {}
         self._private_ws_retry_after: dict[int, float] = {}
 
-        # Executor
-        self._strategy_executor: Optional[ThreadPoolExecutor] = None
-
         # Event loop
         self._loop: Optional[asyncio.AbstractEventLoop] = None
 
@@ -126,13 +125,6 @@ class TradingEngine(object):
     @property
     def is_running(self) -> bool:
         return self._running
-
-    @staticmethod
-    def _execute_strategy(
-            strategy: BaseStrategy,
-            snapshot: CoinSnapshot
-    ) -> tuple[BaseStrategy, CoinSnapshot, EventCode]:
-        return strategy, snapshot, strategy.execute(snapshot)
 
     @staticmethod
     def get_period(timestamp: datetime, interval: MarketInterval) -> tuple[datetime, datetime]:
@@ -233,7 +225,7 @@ class TradingEngine(object):
 
     def _create_public_connection(self, symbols: list[str]) -> WebSocket:
         ws = WebSocket(
-            testnet=self._config.trading_mode == TradingMode.TESTNET,
+            testnet=self._config.public_trading_mode == TradingMode.TESTNET,
             channel_type=self._config.category.value
         )
 
@@ -311,7 +303,6 @@ class TradingEngine(object):
                 continue
 
             if size > 0:
-                became_open = position.status in (TradeStatus.OPENING, TradeStatus.UNKNOWN)
                 values = {"qty": size}
 
                 if item.get("avgPrice"):
@@ -322,23 +313,15 @@ class TradingEngine(object):
                 if item.get("takeProfit") not in (None, "", "0"):
                     values["take_profit"] = Decimal(item["takeProfit"])
 
-                if became_open:
-                    values["status"] = TradeStatus.OPEN
-                    open_time = int(item.get("createdTime") or 0)
-                    values["opened_at"] = (
+                values["status"] = TradeStatus.OPEN
+                open_time = int(item.get("createdTime") or 0)
+                values["opened_at"] = (
                         datetime.fromtimestamp(open_time / 1000, timezone.utc)
                         if open_time else position.opened_at or position.created_at
                     )
 
-                position = await self._trade_data_service.update_position(position.id, **values)
+                await self._trade_data_service.update_position(position.id, **values)
 
-                if became_open:
-                    logger.info("Position opened: account=%s symbol=%s", account_id, symbol)
-                    await self.event.send_async(
-                        self.__class__.__name__,
-                        event=EventCode.OPEN,
-                        position=position
-                    )
                 continue
 
             if position.status in (
@@ -628,12 +611,15 @@ class TradingEngine(object):
                     qty=qty
                 )
 
-                try:
-                    await self._trade_data_service.add_position(position)
+                await self._trade_data_service.add_position(position)
 
-                except Exception:  # noqa
-                    logger.error("[%s] Failed to create position: account=%s", symbol, account_id)
-                    continue
+                logger.info("Position opened: account=%s symbol=%s", account_id, symbol)
+
+                await self.event.send_async(
+                    self.__class__.__name__,
+                    event=EventCode.OPEN,
+                    position=position
+                )
 
             except Exception: # noqa
                 logger.error("[%s] Market order submission failed: account=%s", symbol, account_id)
@@ -662,7 +648,7 @@ class TradingEngine(object):
         logger.info("Market values worker started")
 
         while True:
-            event = await self._market_queue.get()
+            event = await self._public_queue.get()
 
             try:
                 # None is our shutdown signal.
@@ -687,7 +673,7 @@ class TradingEngine(object):
                 logger.exception(f"Market event processing error: {exception}")
 
             finally:
-                self._market_queue.task_done()
+                self._public_queue.task_done()
 
     async def _worker_instruments_updater(self, symbols: Optional[list] = None) -> None:
         logger.info("Instruments updater worker started")
@@ -695,10 +681,10 @@ class TradingEngine(object):
         while self._running:
             try:
                 logger.info(
-                    f"Next update instruments in {int(self._config.instruments_update_timedelta.total_seconds())}s"
+                    f"Next update instruments in {self._config.instruments_monitor_interval}s"
                 )
 
-                await asyncio.sleep(self._config.instruments_update_timedelta.total_seconds())
+                await asyncio.sleep(self._config.instruments_monitor_interval)
 
                 logger.info("Update instruments ...")
 
@@ -713,8 +699,6 @@ class TradingEngine(object):
     async def _worker_strategy_executor(self) -> None:
         logger.info("Strategy executor worker started")
 
-        loop = asyncio.get_running_loop()
-
         while True:
             snapshot = await self._snapshot_queue.get()
 
@@ -722,17 +706,12 @@ class TradingEngine(object):
                 if snapshot is None:
                     return None
 
-                futures = [
-                    loop.run_in_executor(self._strategy_executor, self._execute_strategy, strategy, snapshot)
-                    for strategy in self._strategies
-                ]
+                tasks = [asyncio.to_thread(strategy.execute, snapshot) for strategy in self._strategies]
 
-                results = await asyncio.gather(*futures)
+                results = await asyncio.gather(*tasks)
 
-                for strategy, snapshot, event in results:
-                    logger.info(f"[{snapshot.symbol}] Event: {event.name}")
-
-                    if event == EventCode.OPEN:
+                for strategy, flag in zip(self._strategies, results):
+                    if flag:
                         await self._open_trade(strategy, snapshot.symbol)
 
             except Exception as exception:
@@ -901,10 +880,10 @@ class TradingEngine(object):
         if symbols:
             instruments, tickers = await asyncio.gather(
                 asyncio.gather(
-                    *(self._api.load_instruments(self._config.category, symbol) for symbol in symbols)
+                    *(self._public_api.load_instruments(self._config.category, symbol) for symbol in symbols)
                 ),
                 asyncio.gather(
-                    *(self._api.load_tickers(self._config.category, symbol) for symbol in symbols)
+                    *(self._public_api.load_tickers(self._config.category, symbol) for symbol in symbols)
                 )
             )
 
@@ -913,8 +892,8 @@ class TradingEngine(object):
 
         else:
             instruments, tickers = await asyncio.gather(
-                self._api.load_instruments(self._config.category),
-                self._api.load_tickers(self._config.category)
+                self._public_api.load_instruments(self._config.category),
+                self._public_api.load_tickers(self._config.category)
             )
 
         instruments = {instrument.symbol: instrument for instrument in instruments}
@@ -934,12 +913,12 @@ class TradingEngine(object):
     async def _update_instruments(self, symbols: Optional[list] = None) -> None:
         if symbols:
             instruments = await asyncio.gather(
-                *[self._api.load_instruments(self._config.category, symbol) for symbol in symbols]
+                *[self._public_api.load_instruments(self._config.category, symbol) for symbol in symbols]
             )
 
             instruments = [instrument for batch in instruments for instrument in batch]
         else:
-            instruments = await self._api.load_instruments(self._config.category)
+            instruments = await self._public_api.load_instruments(self._config.category)
 
         # Удаления монет, которых больше нет на бирже
         actual_symbols = set([instrument.symbol for instrument in instruments])
@@ -956,7 +935,7 @@ class TradingEngine(object):
                 coin.update_instrument(instrument)
             else:
                 # Если новый инструмент - добавляем монету
-                tickers = await self._api.load_tickers(self._config.category, instrument.symbol)
+                tickers = await self._public_api.load_tickers(self._config.category, instrument.symbol)
                 if tickers:
                     self._coins[instrument.symbol] = Coin(instrument, *tickers, max_len=self._config.memory_length)
 
@@ -1113,7 +1092,8 @@ class TradingEngine(object):
         for key, exchange_position in exchange_map.items():
             if key not in local_keys:
                 logger.error(
-                    "Unknown exchange position detected: account_id=%s symbol=%s side=%s qty=%s entry_price=%s position_idx=%s",
+                    "Unknown exchange position detected: "
+                    "account_id=%s symbol=%s side=%s qty=%s entry_price=%s position_idx=%s",
                     account_id, exchange_position.symbol, exchange_position.side,
                     exchange_position.qty, exchange_position.entry_price, exchange_position.position_idx
                 )
@@ -1362,13 +1342,13 @@ class TradingEngine(object):
             return True
 
     def handle_trade(self, msg: dict) -> None:
-        self._enqueue(self._market_queue, EventType.TRADE, msg)
+        self._enqueue(self._public_queue, EventType.TRADE, msg)
 
     def handle_ticker(self, msg: dict) -> None:
-        self._enqueue(self._market_queue, EventType.TICKER, msg)
+        self._enqueue(self._public_queue, EventType.TICKER, msg)
 
     def handle_kline(self, msg: dict) -> None:
-        self._enqueue(self._market_queue, EventType.KLINE, msg)
+        self._enqueue(self._public_queue, EventType.KLINE, msg)
 
     def handle_position(self, account_id: int, msg: dict) -> None:
         self._enqueue(self._private_queue, PrivateEventType.POSITION, account_id, msg)
@@ -1660,11 +1640,6 @@ class TradingEngine(object):
         self._loop = asyncio.get_running_loop()
         self._running = True
 
-        self._strategy_executor = ThreadPoolExecutor(
-            max_workers=self._config.strategy_workers,
-            thread_name_prefix="strategy-executor"
-        )
-
         logger.info(
             f"Starting market stream: "
             f"{len(symbols_to_subscribe)} symbols, "
@@ -1678,9 +1653,9 @@ class TradingEngine(object):
             name="market-data-worker"
         )
 
-        self._instruments_updater_task = asyncio.create_task(
+        self._instruments_monitor_task = asyncio.create_task(
             self._worker_instruments_updater(symbols),
-            name="instruments-updater-worker"
+            name="instruments-monitor-worker"
         )
 
         self._position_monitor_task = asyncio.create_task(
@@ -1741,7 +1716,7 @@ class TradingEngine(object):
                     else:
                         tasks = {}
                         if DataType.KLINE in downloads:
-                            tasks[DataType.KLINE] = self._api.load_klines(
+                            tasks[DataType.KLINE] = self._public_api.load_klines(
                                 symbol,
                                 self._config.interval.kline_interval,
                                 downloads.get(DataType.KLINE)
@@ -1749,7 +1724,7 @@ class TradingEngine(object):
 
                         if DataType.OPEN_INTEREST in downloads:
                             if self._config.interval.oi_interval:
-                                tasks[DataType.OPEN_INTEREST] = self._api.load_open_interest(
+                                tasks[DataType.OPEN_INTEREST] = self._public_api.load_open_interest(
                                     symbol,
                                     self._config.interval.oi_interval,
                                     downloads.get(DataType.OPEN_INTEREST)
@@ -1827,15 +1802,15 @@ class TradingEngine(object):
             self._position_monitor_task = None
 
         # Останавливаем обновление инструментов.
-        if self._instruments_updater_task is not None:
-            self._instruments_updater_task.cancel()
+        if self._instruments_monitor_task is not None:
+            self._instruments_monitor_task.cancel()
 
             try:
-                await self._instruments_updater_task
+                await self._instruments_monitor_task
             except asyncio.CancelledError:
                 pass
 
-            self._instruments_updater_task = None
+            self._instruments_monitor_task = None
 
         # Останавливаем публичный watchdog.
         if self._public_connection_monitor_task is not None:
@@ -1863,10 +1838,10 @@ class TradingEngine(object):
             self._public_ws_retry_after.clear()
 
         # Завершаем обработку рыночных событий.
-        await self._market_queue.join()
+        await self._public_queue.join()
 
         if self._market_data_task is not None:
-            await self._market_queue.put(None)
+            await self._public_queue.put(None)
             await self._market_data_task
             self._market_data_task = None
 
@@ -1877,10 +1852,6 @@ class TradingEngine(object):
             await self._snapshot_queue.put(None)
             await self._strategy_executor_task
             self._strategy_executor_task = None
-
-        if self._strategy_executor is not None:
-            self._strategy_executor.shutdown(wait=True)
-            self._strategy_executor = None
 
         self._coins.clear()
         self._period_states.clear()

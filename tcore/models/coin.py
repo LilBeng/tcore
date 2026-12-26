@@ -100,7 +100,7 @@ class Coin:
         return sorted(values.values(), key=attrgetter("timestamp"))
 
 
-@dataclass(slots=True)
+@dataclass(frozen=True, slots=True)
 class CoinSnapshot:
     symbol: str
     ticker: Ticker

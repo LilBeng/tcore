@@ -129,7 +129,7 @@ class BaseStrategy(ABC):
         return changes
 
     @abstractmethod
-    def execute(self, snapshot: CoinSnapshot) -> EventCode:
+    def execute(self, snapshot: CoinSnapshot) -> bool:
         ...
 
     def get_data(
@@ -167,5 +167,5 @@ class Strategy(BaseStrategy):
 
         self._tracking: set[str] = set()
 
-    def execute(self, snapshot: CoinSnapshot) -> EventCode:
-        return EventCode.OPEN
+    def execute(self, snapshot: CoinSnapshot) -> bool:
+        return True
