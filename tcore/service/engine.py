@@ -79,8 +79,8 @@ class TradingEngine(object):
                 pool_maxsize=self._config.pool_maxsize,
                 max_retries=self._config.max_retries,
                 backoff_factor=self._config.backoff_factor,
-                testnet=self._config.public_trading_mode == TradingMode.TESTNET,
-                demo=self._config.public_trading_mode == TradingMode.DEMO
+                testnet=self._config.trading_mode == TradingMode.TESTNET,
+                demo=self._config.trading_mode == TradingMode.DEMO
             )
         )
 
@@ -225,7 +225,7 @@ class TradingEngine(object):
 
     def _create_public_connection(self, symbols: list[str]) -> WebSocket:
         ws = WebSocket(
-            testnet=self._config.public_trading_mode == TradingMode.TESTNET,
+            testnet=self._config.trading_mode == TradingMode.TESTNET,
             channel_type=self._config.category.value
         )
 
@@ -523,6 +523,9 @@ class TradingEngine(object):
 
             # Проверяем количество активных позиций.
             active_positions = await self._trade_data_service.get_active_positions(account_id=account_id)
+            # TODO
+
+            print(len(active_positions), [(active_position.status, active_position.symbol) for active_position in active_positions])
             if len(active_positions) >= account.max_open_positions:
                 continue
 
@@ -1073,46 +1076,62 @@ class TradingEngine(object):
 
         exchange_positions = await api.load_positions(category=self._config.category)
         positions = await self._trade_data_service.get_active_positions(account_id)
-        exchange_map = {(p.symbol, p.position_idx): p for p in exchange_positions}
+
+        print(await api.load_closed_pnl(symbol='BCHPERP'))
+        print(positions)
+
+        exchange_map = {(p.symbol, p.position_idx): p for p in exchange_positions if p.qty > 0}
+
         local_keys = {(p.symbol, p.position_idx) for p in positions}
+
+        logger.info(
+            "Positions sync: account=%s exchange_open=%s local_active=%s",
+            account_id, len(exchange_map), len(positions)
+        )
 
         for key, exchange_position in exchange_map.items():
             if key not in local_keys:
                 logger.error(
-                    "Unknown exchange position detected: "
-                    "account_id=%s symbol=%s side=%s qty=%s entry_price=%s position_idx=%s",
-                    account_id, exchange_position.symbol, exchange_position.side,
-                    exchange_position.qty, exchange_position.entry_price, exchange_position.position_idx
+                    "Unknown exchange position: account=%s symbol=%s qty=%s",
+                    account_id, exchange_position.symbol, exchange_position.qty
                 )
 
         for position in positions:
-            exchange_position = exchange_map.get((position.symbol, position.position_idx))
+            key = (position.symbol, position.position_idx)
+            exchange_position = exchange_map.get(key)
 
             if exchange_position is not None:
                 became_open = position.status in (TradeStatus.OPENING, TradeStatus.UNKNOWN)
+
                 values = {
                     "qty": exchange_position.qty,
                     "entry_price": exchange_position.entry_price,
                     "stop_loss": exchange_position.stop_loss,
                     "take_profit": exchange_position.take_profit
                 }
+
                 if became_open:
                     values["status"] = TradeStatus.OPEN
 
-                changed = any(getattr(position, key) != value for key, value in values.items())
+                changed = any(
+                    getattr(position, name) != value
+                    for name, value in values.items()
+                )
+
                 if changed:
                     position = await self._trade_data_service.update_position(position.id, **values)
 
                 if became_open:
                     logger.info(
-                        "Position restored: account=%s symbol=%s side=%s qty=%s",
-                        account_id, position.symbol, position.side.value, position.qty
+                        "Position restored: account=%s symbol=%s qty=%s",
+                        account_id, position.symbol, position.qty
                     )
                     await self.event.send_async(
                         self.__class__.__name__,
                         event=EventCode.OPEN,
                         position=position
                     )
+
                 continue
 
             if position.status in (TradeStatus.OPEN, TradeStatus.CLOSING):
@@ -1120,11 +1139,25 @@ class TradingEngine(object):
                     self._schedule_position_close(position)
                 continue
 
-            # OPENING / UNKNOWN: determine whether the entry order was filled.
-            orders = await api.load_order_history(category=position.category, order_link_id=position.id)
-            order = next((item for item in orders if item.order_link_id == position.id), None)
+            # OPENING / UNKNOWN: check the entry order.
+            orders = await api.load_order_history(
+                category=position.category,
+                order_link_id=position.id
+            )
 
-            if order is None or not order.status.is_closed:
+            order = next(
+                (item for item in orders if item.order_link_id == position.id),
+                None
+            )
+
+            if order is None:
+                logger.warning(
+                    "Entry order not found yet: account=%s symbol=%s id=%s",
+                    account_id, position.symbol, position.id
+                )
+                continue
+
+            if not order.status.is_closed:
                 continue
 
             if order.executed_qty > 0:
@@ -1132,11 +1165,14 @@ class TradingEngine(object):
                     self._schedule_position_close(position)
             else:
                 await self._trade_data_service.update_position(
-                    position.id, status=TradeStatus.CLOSED, closed_at=datetime.now(timezone.utc)
+                    position.id,
+                    status=TradeStatus.CLOSED,
+                    closed_at=datetime.now(timezone.utc)
                 )
+
                 logger.info(
-                    "Entry order finished without execution: account=%s symbol=%s status=%s",
-                    account_id, position.symbol, order.status
+                    "Entry order finished without execution: account=%s symbol=%s",
+                    account_id, position.symbol
                 )
 
         logger.info("Account positions synchronized: account=%s", account_id)

@@ -17,9 +17,9 @@ class EngineConfig(object):
     position_interval: int = 30                             # Максимальное время обновления позиций (сек.)
 
     # Bybit
-    public_trading_mode: TradingMode = TradingMode.LIVE     # Режим торговли
+    trading_mode: TradingMode = TradingMode.LIVE            # Режим торговли
     category: Category = Category.LINEAR                    # Категория рынка Bybit
-    interval: MarketInterval = MarketInterval.M5            # Интервал данных
+    interval: MarketInterval = MarketInterval.M5            # Интервал данных Bybit
     max_subscribe_size: int = 50                            # Максимальное количество символов в одном WebSocket
 
     # HTTP
@@ -52,12 +52,3 @@ class EngineConfig(object):
     @property
     def trading_url(self) -> str:
         return f"sqlite+aiosqlite:///{self.trading_database_path}"
-
-
-@dataclass(slots=True)
-class LocalDBConfig(object):
-    path: str
-
-    @property
-    def url(self) -> str:
-        return f"sqlite+aiosqlite:///{self.path}"

@@ -545,11 +545,10 @@ class ByBitAPI:
         interval = 7 * 24 * 60 * 60 * 1000
 
         close_side = OrderSide.SELL if position.side == OrderSide.BUY else OrderSide.BUY
-
         records = {}
 
         while start_time <= end_time:
-            window_end = min(start_time + interval, end_time)
+            window_end = min(start_time + interval - 1, end_time)
 
             items = await self.load_closed_pnl(
                 category=position.category,
@@ -559,13 +558,9 @@ class ByBitAPI:
             )
 
             for item in items:
-                if item.symbol != position.symbol:
+                if item.symbol != position.symbol or item.side != close_side:
                     continue
-                if item.side != close_side:
-                    continue
-                if item.closed_size <= 0:
-                    continue
-                if item.created_at < start:
+                if item.closed_size <= 0 or item.created_at < start:
                     continue
 
                 records[item.order_id] = item
@@ -573,3 +568,4 @@ class ByBitAPI:
             start_time = window_end + 1
 
         return list(records.values())
+
