@@ -30,11 +30,12 @@ class TradePositionRepository(object):
             exit_price=model.exit_price,
             realized_pnl=model.realized_pnl,
             entry_fee=model.entry_fee,
+            exit_fee=model.exit_fee,
             net_pnl=model.net_pnl,
             created_at=model.created_at,
             opened_at=model.opened_at,
             closed_at=model.closed_at,
-            updated_at=model.updated_at,
+            updated_at=model.updated_at
         )
 
     async def add(self, position: TradePosition) -> TradePosition:
@@ -124,21 +125,10 @@ class TradePositionRepository(object):
 
     async def update(self, position_id: str, **values: Any) -> TradePosition:
         allowed_fields = {
-            "status",
-            "qty",
-            "stop_loss",
-            "take_profit",
-            "entry_price",
-            "stop_loss",
-            "take_profit",
-            "entry_price",
-            "exit_price",
-            "realized_pnl",
-            "entry_fee",
-            "exit_fee",
-            "net_pnl",
-            "opened_at",
-            "closed_at"
+            "status", "qty", "stop_loss", "take_profit",
+            "entry_price", "exit_price", "realized_pnl",
+            "entry_fee", "exit_fee", "net_pnl",
+            "opened_at", "closed_at"
         }
 
         invalid_fields = set(values) - allowed_fields
