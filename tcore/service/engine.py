@@ -9,6 +9,7 @@ from functools import partial
 from typing import Optional, Any
 
 from blinker import Signal
+from pybit.exceptions import InvalidRequestError
 from pybit.unified_trading import WebSocket
 
 from tcore.models.account import TradeAccount
@@ -293,40 +294,61 @@ class TradingEngine(object):
             if item.get("category") != self._config.category.value:
                 continue
 
-            symbol = item["symbol"]
+            symbol = item.get("symbol")
+            if not symbol:
+                continue
+
             position_idx = PositionIdx(int(item.get("positionIdx", 0)))
             size = Decimal(item.get("size") or "0")
 
             positions = await self._trade_data_service.get_active_positions(account_id)
-            position = next((p for p in positions if p.symbol == symbol and p.position_idx == position_idx), None)
+            position = next(
+                (
+                    p for p in positions
+                    if p.symbol == symbol and p.position_idx == position_idx
+                ),
+                None
+            )
+
             if position is None:
                 continue
 
-            if size > 0:
-                values = {"qty": size}
-
-                if item.get("avgPrice"):
-                    values["entry_price"] = Decimal(item["avgPrice"])
-
-                if item.get("stopLoss") not in (None, "", "0"):
-                    values["stop_loss"] = Decimal(item["stopLoss"])
-                if item.get("takeProfit") not in (None, "", "0"):
-                    values["take_profit"] = Decimal(item["takeProfit"])
-
-                values["status"] = TradeStatus.OPEN
-                values["opened_at"] = datetime.fromtimestamp(int(item.get("openTime")) / 1000, timezone.utc)
-
-                await self._trade_data_service.update_position(position.id, **values)
-
+            if size <= 0:
+                self._schedule_position_close(position)
                 continue
 
-            if position.status in (
-                TradeStatus.OPENING,
-                TradeStatus.OPEN,
-                TradeStatus.CLOSING,
-                TradeStatus.UNKNOWN
-            ):
-                self._schedule_position_close(position)
+            values = {"qty": size}
+
+            if item.get("avgPrice"):
+                values["entry_price"] = Decimal(item["avgPrice"])
+
+            if item.get("stopLoss") not in (None, "", "0"):
+                values["stop_loss"] = Decimal(item["stopLoss"])
+
+            if item.get("takeProfit") not in (None, "", "0"):
+                values["take_profit"] = Decimal(item["takeProfit"])
+
+            if position.status in (TradeStatus.OPENING, TradeStatus.UNKNOWN):
+                values["status"] = TradeStatus.OPEN
+
+                open_time = item.get("openTime")
+                if open_time and str(open_time) != "0":
+                    values["opened_at"] = datetime.fromtimestamp(
+                        int(open_time) / 1000,
+                        timezone.utc
+                    )
+
+            updated = await self._trade_data_service.update_position(
+                position.id,
+                **values
+            )
+
+            if position.status in (TradeStatus.OPENING, TradeStatus.UNKNOWN):
+                await self.event.send_async(
+                    self.__class__.__name__,
+                    event=EventCode.OPEN,
+                    position=updated
+                )
 
     def _schedule_position_close(self, position: TradePosition) -> None:
         task = self._position_close_tasks.get(position.id)
@@ -367,6 +389,99 @@ class TradingEngine(object):
         finally:
             if self._position_close_tasks.get(position_id) is asyncio.current_task():
                 self._position_close_tasks.pop(position_id, None) # noqa
+
+    async def _recover_position(self, position: TradePosition) -> None:
+        api = self._account_connections.get(position.account_id)
+        if api is None or position.status != TradeStatus.UNKNOWN:
+            return
+
+        try:
+            exchange_positions = await api.load_positions(
+                category=position.category,
+                symbol=position.symbol
+            )
+
+            exchange_position = next(
+                (
+                    item for item in exchange_positions
+                    if item.symbol == position.symbol and item.position_idx == position.position_idx and item.qty > 0
+                ),
+                None
+            )
+
+            if exchange_position is not None:
+                if exchange_position.side != position.side:
+                    logger.error(
+                        "Position side mismatch: account=%s symbol=%s local=%s exchange=%s",
+                        position.account_id, position.symbol,
+                        position.side, exchange_position.side
+                    )
+                    return
+
+                position = await self._trade_data_service.update_position(
+                    position.id,
+                    status=TradeStatus.OPEN,
+                    qty=exchange_position.qty,
+                    entry_price=exchange_position.entry_price,
+                    stop_loss=exchange_position.stop_loss,
+                    take_profit=exchange_position.take_profit
+                )
+
+                await self.event.send_async(
+                    self.__class__.__name__,
+                    event=EventCode.OPEN,
+                    position=position
+                )
+
+                logger.info(
+                    "Unknown position restored as OPEN: account=%s symbol=%s",
+                    position.account_id, position.symbol
+                )
+                return
+
+            orders = await api.load_order_history(
+                category=position.category,
+                order_link_id=position.id
+            )
+
+            order = next(
+                (item for item in orders if item.order_link_id == position.id),
+                None
+            )
+
+            if order is None:
+                await self._trade_data_service.delete_position(position.id)
+
+                logger.warning(
+                    "Unknown position deleted: account=%s symbol=%s id=%s",
+                    position.account_id, position.symbol, position.id
+                )
+                return
+
+            status = getattr(order.status, "value", order.status)
+
+            if status in ("Rejected", "Cancelled", "Deactivated") and order.executed_qty == 0:
+                await self._trade_data_service.update_position(
+                    position.id,
+                    status=TradeStatus.CLOSED,
+                    closed_at=order.updated_at
+                )
+                return
+
+            if order.executed_qty > 0 and status in (
+                    "Filled", "PartiallyFilledCanceled", "Cancelled"
+            ):
+                if not await self._mark_position_closed(position):
+                    self._schedule_position_close(position)
+                return
+
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception(
+                "Failed to recover position: account=%s symbol=%s id=%s",
+                position.account_id, position.symbol, position.id
+            )
 
     def _process_trade(self, msg: dict) -> None:
         topic = msg.get("topic", "")
@@ -445,74 +560,57 @@ class TradingEngine(object):
 
     async def _open_trade(self, strategy: BaseStrategy, symbol: str) -> None:
         coin = self._coins.get(symbol)
-
         if coin is None or not coin.is_actual:
-            return None
+            return
 
-        # Проверяем рыночную цену.
         last_price = coin.ticker.last_price
-
         if last_price <= 0:
             logger.warning("[%s] Invalid market price: %s", symbol, last_price)
-            return None
+            return
 
-        # Получаем параметры стратегии.
         side = strategy.side
         sl_percent = Decimal(str(strategy.stop_loss_percent))
         tp_percent = Decimal(str(strategy.take_profit_percent))
 
         if sl_percent <= 0 or tp_percent <= 0:
             logger.error("[%s] Invalid SL/TP percentages", symbol)
-            return None
+            return
 
-        # Получаем параметры инструмента.
         tick_size = coin.instrument.price_filter.tick_size
-
         if tick_size <= 0:
             logger.error("[%s] Invalid tick_size: %s", symbol, tick_size)
-            return None
+            return
 
-        # Предварительная цена входа.
-        expected_entry_price = last_price
-
-        # Рассчитываем SL и TP.
         levels = calculate_stop_loss_take_profit(
             side=side,
-            entry_price=expected_entry_price,
+            entry_price=last_price,
             stop_loss_percent=sl_percent,
             take_profit_percent=tp_percent
         )
 
         if levels is None:
             logger.error("[%s] Failed to calculate SL/TP", symbol)
-            return None
+            return
 
         stop_loss, take_profit = levels
 
-        # Округляем цены по tick_size.
         if side == OrderSide.BUY:
             stop_loss = (stop_loss / tick_size).to_integral_value(rounding=ROUND_DOWN) * tick_size
             take_profit = (take_profit / tick_size).to_integral_value(rounding=ROUND_UP) * tick_size
-
-            valid_levels = stop_loss < expected_entry_price < take_profit
-
+            valid_levels = stop_loss < last_price < take_profit
         elif side == OrderSide.SELL:
             stop_loss = (stop_loss / tick_size).to_integral_value(rounding=ROUND_UP) * tick_size
             take_profit = (take_profit / tick_size).to_integral_value(rounding=ROUND_DOWN) * tick_size
-
-            valid_levels = take_profit < expected_entry_price < stop_loss
-
+            valid_levels = take_profit < last_price < stop_loss
         else:
             logger.error("[%s] Unsupported order side: %s", symbol, side)
-            return None
+            return
 
         if not valid_levels:
             logger.error("[%s] Invalid SL/TP levels after rounding", symbol)
-            return None
+            return
 
-        # Обрабатываем все активные торговые аккаунты.
         for account_id, account in self._accounts.items():
-
             if not account.is_active:
                 continue
 
@@ -521,15 +619,19 @@ class TradingEngine(object):
                 logger.warning("[%s] API connection not found: account=%s", symbol, account_id)
                 continue
 
-            # Проверяем количество активных позиций.
-            active_positions = await self._trade_data_service.get_active_positions(account_id=account_id)
-            # TODO
+            active_positions = await self._trade_data_service.get_active_positions(account_id)
 
-            print(len(active_positions), [(active_position.status, active_position.symbol) for active_position in active_positions])
+            # Восстановление неопределенных позиций
+            unknown_positions = [position for position in active_positions if position.status == TradeStatus.UNKNOWN]
+            if unknown_positions:
+                for position in unknown_positions:
+                    await self._recover_position(position)
+
+                active_positions = await self._trade_data_service.get_active_positions(account_id)
+
             if len(active_positions) >= account.max_open_positions:
                 continue
 
-            # Не допускаем повторного открытия позиции.
             active_position = await self._trade_data_service.get_active_position(
                 account_id=account_id,
                 symbol=symbol,
@@ -538,42 +640,42 @@ class TradingEngine(object):
             if active_position is not None:
                 continue
 
-            # Получаем баланс аккаунта.
             balance = await api.load_wallet_balance()
             if balance is None or balance.total_equity <= 0:
                 logger.warning("[%s] Invalid account balance: account=%s", symbol, account_id)
                 continue
 
-            # Рассчитываем количество.
             qty = calculate_qty(
                 account=account,
                 instrument=coin.instrument,
                 balance=balance,
                 side=side,
-                entry_price=expected_entry_price,
-                stop_loss=stop_loss,
+                entry_price=last_price,
+                stop_loss=stop_loss
             )
 
             if qty is None or qty <= 0:
                 logger.info("[%s] Position quantity is too small: account=%s", symbol, account_id)
                 continue
 
-            # Генерируем единый ID позиции и заявки Bybit.
             position_id = uuid.uuid4().hex
 
-            logger.info(
-                "[%s] Sending market order: side=%s qty=%s "
-                "expected_price=%s SL=%s TP=%s account=%s",
-                symbol,
-                side.value,
-                qty,
-                expected_entry_price,
-                stop_loss,
-                take_profit,
-                account_id
+            position = TradePosition(
+                id=position_id,
+                account_id=account_id,
+                symbol=symbol,
+                category=self._config.category,
+                side=side,
+                position_idx=strategy.position_idx,
+                status=TradeStatus.OPENING,
+                stop_loss=stop_loss,
+                take_profit=take_profit,
+                qty=qty
             )
 
-            # Отправляем рыночную заявку с SL/TP.
+            # Сначала сохраняем позицию, только потом отправляем заявку.
+            await self._trade_data_service.add_position(position)
+
             try:
                 receipt = await api.place_market_order(
                     symbol=symbol,
@@ -584,54 +686,49 @@ class TradingEngine(object):
                     category=self._config.category,
                     reduce_only=False,
                     stop_loss=stop_loss,
-                    take_profit=take_profit,
+                    take_profit=take_profit
                 )
 
-                # Сохраняем позицию в БД.
-                position = TradePosition(
-                    id=position_id,
-                    account_id=account_id,
-                    symbol=symbol,
-                    category=self._config.category,
-                    side=side,
-                    position_idx=strategy.position_idx,
-                    status=TradeStatus.OPENING,
-                    stop_loss=stop_loss,
-                    take_profit=take_profit,
-                    qty=qty
+            except InvalidRequestError:
+                await self._trade_data_service.update_position(
+                    position_id,
+                    status=TradeStatus.CLOSED
                 )
 
-                await self._trade_data_service.add_position(position)
+                logger.error(
+                    "[%s] Order rejected by exchange: account=%s link_id=%s error=%s", symbol, account_id, position_id
+                )
+                continue
 
-                logger.info("Position opened: account=%s symbol=%s", account_id, symbol)
-
-                await self.event.send_async(
-                    self.__class__.__name__,
-                    event=EventCode.OPEN,
-                    position=position
+            except Exception:
+                # Результат отправки неизвестен. Не отправляем заявку повторно.
+                await self._trade_data_service.update_position(
+                    position_id,
+                    status=TradeStatus.UNKNOWN
                 )
 
-            except Exception: # noqa
-                logger.error("[%s] Market order submission failed: account=%s", symbol, account_id)
-
+                logger.error(
+                    "[%s] Order submission result is unknown: account=%s link_id=%s", symbol, account_id, position_id
+                )
                 continue
 
             if receipt is None:
-                logger.error(
-                    "[%s] Market order result is unknown: link_id=%s account=%s",
-                    symbol,
+                # API вернул явный отказ Bybit.
+                await self._trade_data_service.update_position(
                     position_id,
-                    account_id
+                    status=TradeStatus.CLOSED,
+                    closed_at=datetime.now(timezone.utc)
                 )
 
+                logger.error(
+                    "[%s] Order rejected: account=%s link_id=%s",
+                    symbol, account_id, position_id
+                )
                 continue
 
             logger.info(
-                "[%s] Market order submitted: order_id=%s link_id=%s account=%s",
-                symbol,
-                receipt.order_id,
-                position_id,
-                account_id
+                "[%s] Market order submitted: account=%s order_id=%s link_id=%s",
+                symbol, account_id, receipt.order_id, position_id
             )
 
     async def _worker_market_data(self) -> None:
@@ -1077,10 +1174,11 @@ class TradingEngine(object):
         exchange_positions = await api.load_positions(category=self._config.category)
         positions = await self._trade_data_service.get_active_positions(account_id)
 
-        print(await api.load_closed_pnl(symbol='BCHPERP'))
-        print(positions)
-
-        exchange_map = {(p.symbol, p.position_idx): p for p in exchange_positions if p.qty > 0}
+        exchange_map = {
+            (p.symbol, p.position_idx): p
+            for p in exchange_positions
+            if p.qty > 0
+        }
 
         local_keys = {(p.symbol, p.position_idx) for p in positions}
 
@@ -1096,11 +1194,26 @@ class TradingEngine(object):
                     account_id, exchange_position.symbol, exchange_position.qty
                 )
 
+        terminal_statuses = {
+            "Filled",
+            "PartiallyFilledCanceled",
+            "Cancelled",
+            "Rejected",
+            "Deactivated"
+        }
+
         for position in positions:
             key = (position.symbol, position.position_idx)
             exchange_position = exchange_map.get(key)
 
             if exchange_position is not None:
+                if exchange_position.side != position.side:
+                    logger.error(
+                        "Position side mismatch: account=%s symbol=%s local=%s exchange=%s",
+                        account_id, position.symbol, position.side, exchange_position.side
+                    )
+                    continue
+
                 became_open = position.status in (TradeStatus.OPENING, TradeStatus.UNKNOWN)
 
                 values = {
@@ -1119,13 +1232,16 @@ class TradingEngine(object):
                 )
 
                 if changed:
-                    position = await self._trade_data_service.update_position(position.id, **values)
+                    position = await self._trade_data_service.update_position(
+                        position.id, **values
+                    )
 
                 if became_open:
                     logger.info(
                         "Position restored: account=%s symbol=%s qty=%s",
                         account_id, position.symbol, position.qty
                     )
+
                     await self.event.send_async(
                         self.__class__.__name__,
                         event=EventCode.OPEN,
@@ -1139,11 +1255,17 @@ class TradingEngine(object):
                     self._schedule_position_close(position)
                 continue
 
-            # OPENING / UNKNOWN: check the entry order.
-            orders = await api.load_order_history(
-                category=position.category,
-                order_link_id=position.id
-            )
+            try:
+                orders = await api.load_order_history(
+                    category=position.category,
+                    order_link_id=position.id
+                )
+            except Exception:
+                logger.exception(
+                    "Failed to load entry order: account=%s position=%s",
+                    account_id, position.id
+                )
+                continue
 
             order = next(
                 (item for item in orders if item.order_link_id == position.id),
@@ -1152,27 +1274,36 @@ class TradingEngine(object):
 
             if order is None:
                 logger.warning(
-                    "Entry order not found yet: account=%s symbol=%s id=%s",
+                    "Entry order not found, keeping position UNKNOWN: account=%s symbol=%s id=%s",
                     account_id, position.symbol, position.id
                 )
+
+                await self._recover_position(position)
+
                 continue
 
-            if not order.status.is_closed:
+            if order.status not in terminal_statuses:
                 continue
 
             if order.executed_qty > 0:
                 if not await self._mark_position_closed(position):
                     self._schedule_position_close(position)
+
+                logger.info(
+                    "Entry order finished with execution, checking closure: "
+                    "account=%s symbol=%s status=%s executed_qty=%s",
+                    account_id, position.symbol, order.status, order.executed_qty
+                )
             else:
                 await self._trade_data_service.update_position(
                     position.id,
                     status=TradeStatus.CLOSED,
-                    closed_at=datetime.now(timezone.utc)
+                    closed_at=order.updated_at
                 )
 
                 logger.info(
-                    "Entry order finished without execution: account=%s symbol=%s",
-                    account_id, position.symbol
+                    "Entry order rejected/cancelled without execution: account=%s symbol=%s status=%s",
+                    account_id, position.symbol, order.status
                 )
 
         logger.info("Account positions synchronized: account=%s", account_id)
@@ -1199,18 +1330,17 @@ class TradingEngine(object):
 
             api = self._account_connections.get(position.account_id)
             if api is None:
-                logger.error(
-                    "Cannot finalize position: API connection not found: %s",
-                    position.id
-                )
+                logger.error("Cannot finalize position: API connection not found: %s", position.id)
                 return False
 
-            # Verify that the position is actually closed on the exchange.
             exchange_positions = await api.load_positions(category=position.category)
+
             exchange_position = next(
                 (
-                    item for item in exchange_positions
-                    if item.symbol == position.symbol and item.position_idx == position.position_idx and item.qty > 0
+                    p for p in exchange_positions
+                    if p.symbol == position.symbol
+                       and p.position_idx == position.position_idx
+                       and p.qty > 0
                 ),
                 None
             )
@@ -1221,11 +1351,10 @@ class TradingEngine(object):
             records = await api.load_position_closed_pnl(position)
 
             records_by_order = {}
+            close_side = OrderSide.SELL if position.side == OrderSide.BUY else OrderSide.BUY
 
             for item in records:
-                if item.symbol != position.symbol:
-                    continue
-                if item.side != (OrderSide.SELL if position.side == OrderSide.BUY else OrderSide.BUY):
+                if item.symbol != position.symbol or item.side != close_side:
                     continue
                 if item.closed_size <= 0:
                     continue
@@ -1255,69 +1384,51 @@ class TradingEngine(object):
                 Decimal("0")
             )
 
-            close_side = (
-                OrderSide.SELL if position.side == OrderSide.BUY else OrderSide.BUY
-            )
-
             executions = {}
-            closed_at = None
 
             for order_id in records_by_order:
-                order_executions = await api.load_executions(
+                items = await api.load_executions(
                     order_id=order_id,
                     category=position.category
                 )
 
-                for execution in order_executions:
+                for execution in items:
                     if execution.execution_id in executions:
                         continue
-                    if execution.symbol != position.symbol:
-                        continue
-                    if execution.side != close_side:
+                    if execution.symbol != position.symbol or execution.side != close_side:
                         continue
                     if execution.closed_size <= 0:
                         continue
 
                     executions[execution.execution_id] = execution
 
-                    if closed_at is None or execution.timestamp > closed_at:
-                        closed_at = execution.timestamp
-
             if not executions:
-                logger.warning(
-                    "Closing executions not available yet: %s",
-                    position.id
-                )
                 return False
 
             closed_qty = sum(
-                (execution.closed_size for execution in executions.values()),
+                (item.closed_size for item in executions.values()),
                 Decimal("0")
             )
 
             if closed_qty != expected_qty:
                 logger.warning(
-                    "Incomplete closing executions for %s: executions=%s closed_pnl=%s",
-                    position.id,
-                    closed_qty,
-                    expected_qty
+                    "Incomplete closing executions: position=%s executions=%s closed_pnl=%s",
+                    position.id, closed_qty, expected_qty
                 )
                 return False
 
             exit_value = sum(
-                (
-                    execution.price * execution.closed_size
-                    for execution in executions.values()
-                ),
+                (item.price * item.closed_size for item in executions.values()),
                 Decimal("0")
             )
 
             realized_pnl = sum(
-                (execution.realized_pnl for execution in executions.values()),
+                (item.realized_pnl for item in executions.values()),
                 Decimal("0")
             )
 
             exit_price = exit_value / closed_qty
+            closed_at = max(item.timestamp for item in executions.values())
 
             updated_position = await self._trade_data_service.update_position(
                 position.id,
@@ -1328,15 +1439,8 @@ class TradingEngine(object):
                 entry_fee=entry_fee,
                 exit_fee=exit_fee,
                 net_pnl=net_pnl,
-                closed_at=closed_at or datetime.now(timezone.utc)
+                closed_at=closed_at
             )
-
-            if updated_position is None:
-                logger.error(
-                    "Failed to update closed position in DB: %s",
-                    position.id
-                )
-                return False
 
             logger.info(
                 "Position closed: account=%s symbol=%s side=%s qty=%s "
@@ -1357,10 +1461,7 @@ class TradingEngine(object):
                     position=updated_position
                 )
             except Exception:
-                logger.exception(
-                    "Position closed but CLOSE event failed: position=%s",
-                    position.id
-                )
+                logger.exception("CLOSE event failed: position=%s", position.id)
 
             return True
 

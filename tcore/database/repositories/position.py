@@ -1,7 +1,7 @@
 from datetime import datetime, timezone
 from typing import Optional, Any
 
-from sqlalchemy import select
+from sqlalchemy import select, delete
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from tcore.database.models import TradePositionDAO
@@ -75,6 +75,11 @@ class TradePositionRepository(object):
                 return None
 
             return self._to_entity(model)  # noqa
+
+    async def delete(self, position_id: str) -> None:
+        async with self._session_factory() as session:
+            await session.execute(delete(TradePositionDAO).where(TradePositionDAO.id == position_id))
+            await session.commit()
 
     async def get_active_positions(self, account_id: Optional[int] = None) -> list[TradePosition]:
         active_statuses = (

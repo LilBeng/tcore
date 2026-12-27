@@ -75,3 +75,6 @@ class TradeDataService(object):
 
     async def update_position(self, position_id: str, **values: Any) -> TradePosition:
         return await self.database.positions.update(position_id, **values)
+
+    async def delete_position(self, position_id: str) -> None:
+        await self.database.positions.delete(position_id)

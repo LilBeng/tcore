@@ -2,7 +2,7 @@
 import asyncio
 import logging
 import time
-from datetime import timezone, datetime
+from datetime import timezone, datetime, timedelta
 from decimal import Decimal
 from functools import partial
 from typing import Optional
@@ -540,7 +540,24 @@ class ByBitAPI:
         if start.tzinfo is None:
             start = start.replace(tzinfo=timezone.utc)
 
-        start_time = int(start.timestamp() * 1000)
+        # Используем фактическое время создания входной заявки Bybit.
+        orders = await self.load_order_history(
+            category=position.category,
+            order_link_id=position.id
+        )
+
+        entry_order = next(
+            (item for item in orders if item.order_link_id == position.id),
+            None
+        )
+
+        if entry_order is not None:
+            start = min(start, entry_order.created_at)
+
+        # Небольшой допуск на расхождение времени.
+        start -= timedelta(seconds=2)
+
+        start_time = max(0, int(start.timestamp() * 1000))
         end_time = int(datetime.now(timezone.utc).timestamp() * 1000)
         interval = 7 * 24 * 60 * 60 * 1000
 
