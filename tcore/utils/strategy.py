@@ -7,7 +7,7 @@ from functools import partial
 from typing import DefaultDict
 
 from tcore.models.coin import CoinSnapshot
-from tcore.models.enums import MarketInterval, DataType, EventCode, ValueType, OrderSide, PositionIdx
+from tcore.models.enums import MarketInterval, DataType, ValueType, OrderSide, PositionIdx
 from tcore.utils.indicator import calculate_sma
 
 
@@ -114,7 +114,7 @@ class BaseStrategy(ABC):
             elif value_type == ValueType.OPEN_INTEREST:
                 values.append(obj.single_open_interest) # noqa
             elif value_type == ValueType.CVD:
-                values.append(obj.value) # noqa
+                values.append(obj.close) # noqa
             elif value_type == ValueType.FUNDING_RATE:
                 values.append(obj.value) # noqa
             else:

@@ -29,6 +29,10 @@ class ByBitAPI:
     def __init__(self, session: HTTP) -> None:
         self.session = session
 
+    async def close(self) -> None:
+        if self.session.client:
+            await asyncio.to_thread(self.session.client.close)
+
     @staticmethod
     async def _fetch_with_retry(fetch_func, error_msg: str, max_retries: int = 3) -> dict:
         if max_retries < 0:
@@ -221,21 +225,36 @@ class ByBitAPI:
     ) -> list[FundingRate]:
         if limit <= 0:
             raise ValueError("limit must be greater than zero")
+        if category not in (Category.LINEAR, Category.INVERSE):
+            raise ValueError("Funding rate history supports LINEAR and INVERSE")
 
-        params = {
-            "category": category.value,
-            "symbol": symbol,
-            "limit": min(limit, 200)
-        }
+        records = {}
+        end_time = None
+        while len(records) < limit:
+            params = {"category": category.value, "symbol": symbol, "limit": min(200, limit - len(records))}
+            if end_time is not None:
+                params["endTime"] = end_time
+            resp = await self._fetch_with_retry(
+                partial(self.session.get_funding_rate_history, **params),
+                f"Failed to load funding rates for {symbol}",
+                max_retries
+            )
+            items = resp["result"].get("list", [])
+            if not items:
+                break
+            for item in items:
+                record = FundingRate.from_api(item)
+                records[record.timestamp] = record
+            oldest = min(int(item["fundingRateTimestamp"]) for item in items)
+            if len(items) < params["limit"] or oldest <= 0:
+                break
+            next_end = oldest - 1
+            if end_time is not None and next_end >= end_time:
+                break
+            end_time = next_end
+            await asyncio.sleep(0.1)
 
-        resp = await self._fetch_with_retry(
-            partial(self.session.get_funding_rate_history, **params),
-            f"Failed to load funding rates for {symbol}",
-            max_retries
-        )
-
-        items = resp["result"].get("list", [])
-        return [FundingRate.from_api(item) for item in reversed(items)]
+        return [records[key] for key in sorted(records)][-limit:]
 
     async def load_trade_history(
         self,
@@ -320,6 +339,8 @@ class ByBitAPI:
         limit: int = 200,
         max_retries: int = 3
     ) -> list[ExchangePosition]:
+        if limit <= 0:
+            raise ValueError("limit must be greater than zero")
         positions = []
         cursor = None
 
@@ -328,7 +349,7 @@ class ByBitAPI:
 
             if symbol:
                 params["symbol"] = symbol
-            else:
+            elif category == Category.LINEAR:
                 params["settleCoin"] = coin_type.value
 
             if cursor:
@@ -554,10 +575,10 @@ class ByBitAPI:
         if entry_order is not None:
             start = min(start, entry_order.created_at)
 
-        # Небольшой допуск на расхождение времени.
-        start -= timedelta(seconds=2)
-
-        start_time = max(0, int(start.timestamp() * 1000))
+        actual_start = start
+        # Допуск используется только для API-запроса, но не для фильтра записей.
+        request_start = start - timedelta(seconds=2)
+        start_time = max(0, int(request_start.timestamp() * 1000))
         end_time = int(datetime.now(timezone.utc).timestamp() * 1000)
         interval = 7 * 24 * 60 * 60 * 1000
 
@@ -577,12 +598,16 @@ class ByBitAPI:
             for item in items:
                 if item.symbol != position.symbol or item.side != close_side:
                     continue
-                if item.closed_size <= 0 or item.created_at < start:
+                if item.closed_size <= 0 or item.created_at < actual_start:
                     continue
 
-                records[item.order_id] = item
+                key = (
+                    item.order_id, item.created_at, item.updated_at, item.closed_size,
+                    item.closed_pnl, item.open_fee, item.close_fee
+                )
+                records[key] = item
 
             start_time = window_end + 1
 
-        return list(records.values())
+        return sorted(records.values(), key=lambda item: (item.created_at, item.order_id))
 

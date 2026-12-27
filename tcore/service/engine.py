@@ -696,11 +696,11 @@ class TradingEngine(object):
                 )
 
                 logger.error(
-                    "[%s] Order rejected by exchange: account=%s link_id=%s error=%s", symbol, account_id, position_id
+                    "[%s] Order rejected by exchange: account=%s link_id=%s", symbol, account_id, position_id
                 )
                 continue
 
-            except Exception:
+            except Exception: # noqa
                 # Результат отправки неизвестен. Не отправляем заявку повторно.
                 await self._trade_data_service.update_position(
                     position_id,
@@ -1768,7 +1768,7 @@ class TradingEngine(object):
             f"Starting market stream: "
             f"{len(symbols_to_subscribe)} symbols, "
             f"{sum([coin.is_actual for coin in self._coins.values()])} actual symbols, "
-            f"interval={self._config.interval.value}m, "
+            f"market interval={self._config.interval.value}m, "
             f"chunk={self._config.max_subscribe_size}"
         )
 

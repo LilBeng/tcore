@@ -52,7 +52,7 @@ class FundingRateRepository(BaseRepository[FundingRateObjectDAO, FundingRate]):
         statement = (
             select(
                 subquery.c.period,
-                func.max(case((subquery.c.first == 1, subquery.c.rate))).label("value")
+                func.max(case((subquery.c.first == 1, subquery.c.value))).label("value")
             )
             .group_by(subquery.c.period)
             .order_by(subquery.c.period.desc())
