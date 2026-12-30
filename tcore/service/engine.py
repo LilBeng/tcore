@@ -1677,13 +1677,11 @@ class TradingEngine(object):
 
         positions = await self._trade_data_service.get_positions(account.id, is_active=True)
 
-        keys_changed = (
-                current.api_key != account.api_key or
-                current.api_secret != account.api_secret or
-                account.trading_mode != account.trading_mode
-        )
+        credentials_changed = current.api_key != account.api_key or current.api_secret != account.api_secret
 
-        if positions and keys_changed:
+        mode_changed = current.trading_mode != account.trading_mode
+
+        if positions and (credentials_changed or mode_changed):
             return False
 
         await self._trade_data_service.update_account(account)
@@ -1691,8 +1689,7 @@ class TradingEngine(object):
         if not self._running:
             return True
 
-        # Если ключи не изменились, обновляем настройки без переподключения.
-        if not keys_changed:
+        if not credentials_changed:
             self._accounts[account.id] = account
             return True
 
@@ -1700,7 +1697,7 @@ class TradingEngine(object):
         if old_ws is not None:
             try:
                 await asyncio.to_thread(old_ws.exit)
-            except Exception:  # noqa
+            except Exception: # noqa
                 logger.exception("Error closing private WebSocket: account=%s", account.id)
 
         self._private_ws_down_since.pop(account.id, None)
@@ -1712,7 +1709,7 @@ class TradingEngine(object):
             try:
                 await self._connect_private_account(account.id)
                 await self._sync_account_positions(account.id)
-            except Exception:  # noqa
+            except Exception: # noqa
                 self._private_ws_down_since.setdefault(account.id, time.monotonic())
                 self._private_ws_retry_after[account.id] = time.monotonic() + self._config.ws_retry_delay
                 logger.exception("Failed to update private connection: account=%s", account.id)
@@ -1748,7 +1745,7 @@ class TradingEngine(object):
 
         return True
 
-    async def start(self, symbols: Optional[list] = None, load_data: bool = False) -> None:
+    async def start(self, symbols: Optional[list] = None, restore: bool = False) -> None:
         if self._running:
             logger.warning("Market data stream already running")
             return None
@@ -1842,7 +1839,7 @@ class TradingEngine(object):
             for start in range(0, len(symbols_to_subscribe), self._config.max_subscribe_size):
                 chunk = symbols_to_subscribe[start:start + self._config.max_subscribe_size]
 
-                if downloads:
+                if downloads and not restore:
                     for symbol in chunk:
                         if symbol not in actual_symbols:
                             # Подписываемся на рыночные данные
@@ -1877,26 +1874,12 @@ class TradingEngine(object):
 
                                 self._market_service.writer.add_many(symbol, values)
 
-                            if load_data:
-                                coin.extend_klines(
-                                    await self._market_service.database.klines.get(symbol, coin.max_len)
-                                )
-                                coin.extend_cvds(
-                                    await self._market_service.database.cvds.get(symbol, coin.max_len)
-                                )
-                                coin.extend_open_interests(
-                                    await self._market_service.database.open_interests.get(symbol, coin.max_len)
-                                )
-                                coin.extend_funding_rates(
-                                    await self._market_service.database.funding_rates.get(symbol, coin.max_len)
-                                )
-
                             # Подписываемся на рыночные данные
                             await self.subscribe_symbol(symbol)
 
                 else:
-                    for symbol in chunk:
-                        if load_data:
+                    if restore:
+                        for symbol in chunk:
                             coin = self._coins.get(symbol)
                             if coin.is_actual:
                                 coin.extend_klines(
@@ -2034,17 +2017,14 @@ class TradingEngine(object):
 
         logger.info("Market data stream stopped")
 
-    async def restart(self) -> None:
-        if not self._running:
-            logger.warning("Cannot restart: engine is not running")
+    async def restore(self) -> None:
+        if self._running:
+            logger.warning("Cannot restore: engine is running")
             return None
 
-        symbols = list(self._coins)
+        logger.info("Restore trading engine...")
 
-        logger.info("Restarting trading engine...")
-
-        await self.stop()
-        await self.start(symbols, True)
+        await self.start(restore=True)
 
     async def close_active_positions(self, account: TradeAccount) -> bool:
         api = self._account_connections.get(account.id)

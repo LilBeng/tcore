@@ -69,7 +69,7 @@ class BotController:
             await self.engine.start()
         elif action == "stop":
             await self.engine.stop()
-        elif action == "restart":
-            await self.engine.restart()
+        elif action == "restore":
+            await self.engine.start(restore=True)
         else:
             raise ValueError(f"Unknown engine action: {action}")

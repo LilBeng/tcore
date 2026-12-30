@@ -305,10 +305,7 @@ async def set_mode(call: CallbackQuery, controller: BotController) -> None:
         return None
 
     if not await controller.update_account(account):
-        await _show_error(
-            call,
-            "Отключи торговлю и закрой позиции перед изменением режима",
-        )
+        await _show_error(call, "Закрой позиции перед изменением параметра")
         return None
 
     await settings_page(call, controller)
@@ -383,10 +380,10 @@ async def save_setting(
             raise ValueError("Неизвестная настройка")
 
         if not await controller.update_account(account):
-            raise ValueError("Изменение запрещено: проверь состояние торговли и активные позиции")
+            raise ValueError("Закрой позиции перед изменением параметра")
 
     except (ValueError, TypeError) as exc:
-        await message.answer(f"Ошибка: {escape(str(exc))}. Попробуй ещё раз.")
+        await message.answer(f"Ошибка: {escape(str(exc))}.")
         return None
 
     finally:
@@ -431,7 +428,7 @@ async def admin_page(call: CallbackQuery, controller: BotController) -> None:
         return None
 
     engine_status = "работает" if controller.engine.is_running else "остановлен"
-    text = f"<b>Администрирование</b>\nДвижок: {engine_status}"
+    text = f"<b>Администрирование</b>\nTCore: {engine_status}"
 
     await _show_page(
         call,
@@ -440,7 +437,7 @@ async def admin_page(call: CallbackQuery, controller: BotController) -> None:
     )
 
 
-@router.callback_query(F.data.in_({"engine_start", "engine_stop", "engine_restart"}))
+@router.callback_query(F.data.in_({"engine_start", "engine_stop", "engine_restore"}))
 async def ask_engine_action(call: CallbackQuery, controller: BotController) -> None:
     if not _is_admin(call.from_user.id, controller):
         await _show_error(call, "Нет доступа")
@@ -469,7 +466,7 @@ async def confirm_action(call: CallbackQuery, controller: BotController) -> None
 
         await _show_page(call, text, reply_markup=back_menu(is_admin))
 
-    elif action in {"engine_start", "engine_stop", "engine_restart"}:
+    elif action in {"engine_start", "engine_stop", "engine_restore"}:
         if not is_admin:
             await _show_error(call, "Недостаточно прав")
             return None
@@ -481,4 +478,3 @@ async def confirm_action(call: CallbackQuery, controller: BotController) -> None
     else:
         await _show_error(call, "Неизвестное действие")
         return None
-

@@ -32,10 +32,10 @@ def back_menu(is_admin: bool = False) -> InlineKeyboardMarkup:
 def admin_menu(running: bool) -> InlineKeyboardMarkup:
     kb = InlineKeyboardBuilder()
     kb.button(
-        text="⏹ Остановить движок" if running else "▶️ Запустить движок",
+        text="⏹ Остановить" if running else "▶️ Запустить",
         callback_data="engine_stop" if running else "engine_start"
     )
-    kb.button(text="🔄 Перезапустить движок", callback_data="engine_restart")
+    kb.button(text="🔄 Восстановить", callback_data="engine_restore")
     kb.button(text="⬅️ Главное меню", callback_data="home")
     kb.adjust(1)
     return kb.as_markup()
