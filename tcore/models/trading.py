@@ -3,7 +3,7 @@ from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Optional
 
-from tcore.models.enums import Category, PositionIdx, OrderSide, OrderStatus
+from tcore.models.enums import PositionIdx, OrderSide, OrderStatus
 
 
 @dataclass(slots=True)

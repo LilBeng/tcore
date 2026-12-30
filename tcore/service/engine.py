@@ -127,6 +127,10 @@ class TradingEngine(object):
     def is_running(self) -> bool:
         return self._running
 
+    @property
+    def config(self) -> EngineConfig:
+        return self._config
+
     @staticmethod
     def get_period(timestamp: datetime, interval: MarketInterval) -> tuple[datetime, datetime]:
         timestamp = timestamp.astimezone(timezone.utc)
@@ -301,7 +305,7 @@ class TradingEngine(object):
             position_idx = PositionIdx(int(item.get("positionIdx", 0)))
             size = Decimal(item.get("size") or "0")
 
-            positions = await self._trade_data_service.get_active_positions(account_id)
+            positions = await self._trade_data_service.get_positions(account_id, is_active=True)
             position = next(
                 (
                     p for p in positions
@@ -319,8 +323,8 @@ class TradingEngine(object):
 
             values = {"qty": size}
 
-            if item.get("avgPrice"):
-                values["entry_price"] = Decimal(item["avgPrice"])
+            if item.get("entryPrice"):
+                values["entry_price"] = Decimal(item["entryPrice"])
 
             if item.get("stopLoss") not in (None, "", "0"):
                 values["stop_loss"] = Decimal(item["stopLoss"])
@@ -367,7 +371,7 @@ class TradingEngine(object):
     async def _retry_position_close(self, position_id: str, account_id: int, delay: int = 2) -> None:
         try:
             while self._running:
-                positions = await self._trade_data_service.get_active_positions(account_id)
+                positions = await self._trade_data_service.get_positions(account_id, is_active=True)
                 position = next((p for p in positions if p.id == position_id), None)
 
                 if position is None:
@@ -477,7 +481,7 @@ class TradingEngine(object):
 
         except asyncio.CancelledError:
             raise
-        except Exception:
+        except Exception: # noqa
             logger.exception(
                 "Failed to recover position: account=%s symbol=%s id=%s",
                 position.account_id, position.symbol, position.id
@@ -619,7 +623,7 @@ class TradingEngine(object):
                 logger.warning("[%s] API connection not found: account=%s", symbol, account_id)
                 continue
 
-            active_positions = await self._trade_data_service.get_active_positions(account_id)
+            active_positions = await self._trade_data_service.get_positions(account_id, is_active=True)
 
             # Восстановление неопределенных позиций
             unknown_positions = [position for position in active_positions if position.status == TradeStatus.UNKNOWN]
@@ -627,7 +631,7 @@ class TradingEngine(object):
                 for position in unknown_positions:
                     await self._recover_position(position)
 
-                active_positions = await self._trade_data_service.get_active_positions(account_id)
+                active_positions = await self._trade_data_service.get_positions(account_id, is_active=True)
 
             if len(active_positions) >= account.max_open_positions:
                 continue
@@ -668,6 +672,7 @@ class TradingEngine(object):
                 side=side,
                 position_idx=strategy.position_idx,
                 status=TradeStatus.OPENING,
+                entry_price=last_price,
                 stop_loss=stop_loss,
                 take_profit=take_profit,
                 qty=qty
@@ -1172,7 +1177,7 @@ class TradingEngine(object):
             return
 
         exchange_positions = await api.load_positions(category=self._config.category)
-        positions = await self._trade_data_service.get_active_positions(account_id)
+        positions = await self._trade_data_service.get_positions(account_id, is_active=True)
 
         exchange_map = {
             (p.symbol, p.position_idx): p
@@ -1260,7 +1265,7 @@ class TradingEngine(object):
                     category=position.category,
                     order_link_id=position.id
                 )
-            except Exception:
+            except Exception: # noqa
                 logger.exception(
                     "Failed to load entry order: account=%s position=%s",
                     account_id, position.id
@@ -1312,7 +1317,7 @@ class TradingEngine(object):
         lock = self._position_close_locks.setdefault(position.id, asyncio.Lock())
 
         async with lock:
-            positions = await self._trade_data_service.get_active_positions(position.account_id)
+            positions = await self._trade_data_service.get_positions(position.account_id, is_active=True)
             current = next((p for p in positions if p.id == position.id), None)
 
             if current is None:
@@ -1338,9 +1343,7 @@ class TradingEngine(object):
             exchange_position = next(
                 (
                     p for p in exchange_positions
-                    if p.symbol == position.symbol
-                       and p.position_idx == position.position_idx
-                       and p.qty > 0
+                    if p.symbol == position.symbol and p.position_idx == position.position_idx and p.qty > 0
                 ),
                 None
             )
@@ -1460,7 +1463,7 @@ class TradingEngine(object):
                     event=EventCode.CLOSE,
                     position=updated_position
                 )
-            except Exception:
+            except Exception: # noqa
                 logger.exception("CLOSE event failed: position=%s", position.id)
 
             return True
@@ -1672,9 +1675,13 @@ class TradingEngine(object):
         if current is None:
             return False
 
-        positions = await self._trade_data_service.get_active_positions(account.id)
+        positions = await self._trade_data_service.get_positions(account.id, is_active=True)
 
-        keys_changed = current.api_key != account.api_key or current.api_secret != account.api_secret
+        keys_changed = (
+                current.api_key != account.api_key or
+                current.api_secret != account.api_secret or
+                account.trading_mode != account.trading_mode
+        )
 
         if positions and keys_changed:
             return False
@@ -1719,7 +1726,7 @@ class TradingEngine(object):
         if current is None or current.is_active:
             return False
 
-        if await self._trade_data_service.get_active_positions(account.id):
+        if await self._trade_data_service.get_positions(account.id, is_active=True):
             return False
 
         ws = self._private_connections.pop(account.id, None)
@@ -1741,10 +1748,12 @@ class TradingEngine(object):
 
         return True
 
-    async def start(self, symbols: Optional[list] = None) -> None:
+    async def start(self, symbols: Optional[list] = None, load_data: bool = False) -> None:
         if self._running:
             logger.warning("Market data stream already running")
             return None
+
+        self._running = True
 
         await self._market_service.start()
 
@@ -1759,10 +1768,11 @@ class TradingEngine(object):
             await self._market_service.stop()
             await self._trade_data_service.stop()
 
+            self._running = False
+
             return None
 
         self._loop = asyncio.get_running_loop()
-        self._running = True
 
         logger.info(
             f"Starting market stream: "
@@ -1820,64 +1830,99 @@ class TradingEngine(object):
                 self._private_ws_down_since.pop(account_id, None)
                 self._private_ws_retry_after.pop(account_id, None)
 
-            except Exception: # noqa
+            except Exception:  # noqa
                 self._private_ws_down_since.setdefault(account_id, time.monotonic())
                 self._private_ws_retry_after[account_id] = time.monotonic() + self._config.ws_retry_delay
 
                 logger.exception("Failed to initialize private connection: account=%s", account_id)
+        try:
+            downloads = self.merge_requirements(*[strategy.downloads for strategy in self._strategies])
 
-        downloads = self.merge_requirements(*[strategy.downloads for strategy in self._strategies])
+            actual_symbols = set([coin.instrument.symbol for coin in self._coins.values() if coin.is_actual])
+            for start in range(0, len(symbols_to_subscribe), self._config.max_subscribe_size):
+                chunk = symbols_to_subscribe[start:start + self._config.max_subscribe_size]
 
-        actual_symbols = set([coin.instrument.symbol for coin in self._coins.values() if coin.is_actual])
-        for start in range(0, len(symbols_to_subscribe), self._config.max_subscribe_size):
-            chunk = symbols_to_subscribe[start:start + self._config.max_subscribe_size]
-
-            if downloads:
-                for symbol in chunk:
-                    if symbol not in actual_symbols:
-                        # Подписываемся на рыночные данные
-                        await self.subscribe_symbol(symbol)
-                    else:
-                        tasks = {}
-                        if DataType.KLINE in downloads:
-                            tasks[DataType.KLINE] = self._public_api.load_klines(
-                                symbol,
-                                self._config.interval.kline_interval,
-                                downloads.get(DataType.KLINE)
-                            )
-
-                        if DataType.OPEN_INTEREST in downloads:
-                            if self._config.interval.oi_interval:
-                                tasks[DataType.OPEN_INTEREST] = self._public_api.load_open_interest(
+                if downloads:
+                    for symbol in chunk:
+                        if symbol not in actual_symbols:
+                            # Подписываемся на рыночные данные
+                            await self.subscribe_symbol(symbol)
+                        else:
+                            tasks = {}
+                            if DataType.KLINE in downloads:
+                                tasks[DataType.KLINE] = self._public_api.load_klines(
                                     symbol,
-                                    self._config.interval.oi_interval,
-                                    downloads.get(DataType.OPEN_INTEREST)
+                                    self._config.interval.kline_interval,
+                                    downloads.get(DataType.KLINE)
                                 )
 
-                        objects = await asyncio.gather(*tasks.values())
+                            if DataType.OPEN_INTEREST in downloads:
+                                if self._config.interval.oi_interval:
+                                    tasks[DataType.OPEN_INTEREST] = self._public_api.load_open_interest(
+                                        symbol,
+                                        self._config.interval.oi_interval,
+                                        downloads.get(DataType.OPEN_INTEREST)
+                                    )
 
-                        coin = self._coins.get(symbol)
-                        for task, values in zip(tasks, objects):
+                            objects = await asyncio.gather(*tasks.values())
+
+                            coin = self._coins.get(symbol)
+                            for task, values in zip(tasks, objects):
+                                if coin.is_actual:
+                                    if task == DataType.KLINE:
+                                        coin.extend_klines(values)
+
+                                    if task == DataType.OPEN_INTEREST:
+                                        coin.extend_open_interests(values)
+
+                                self._market_service.writer.add_many(symbol, values)
+
+                            if load_data:
+                                coin.extend_klines(
+                                    await self._market_service.database.klines.get(symbol, coin.max_len)
+                                )
+                                coin.extend_cvds(
+                                    await self._market_service.database.cvds.get(symbol, coin.max_len)
+                                )
+                                coin.extend_open_interests(
+                                    await self._market_service.database.open_interests.get(symbol, coin.max_len)
+                                )
+                                coin.extend_funding_rates(
+                                    await self._market_service.database.funding_rates.get(symbol, coin.max_len)
+                                )
+
+                            # Подписываемся на рыночные данные
+                            await self.subscribe_symbol(symbol)
+
+                else:
+                    for symbol in chunk:
+                        if load_data:
+                            coin = self._coins.get(symbol)
                             if coin.is_actual:
-                                if task == DataType.KLINE:
-                                    coin.extend_klines(values)
+                                coin.extend_klines(
+                                    await self._market_service.database.klines.get(symbol, coin.max_len)
+                                )
+                                coin.extend_cvds(
+                                    await self._market_service.database.cvds.get(symbol, coin.max_len)
+                                )
+                                coin.extend_open_interests(
+                                    await self._market_service.database.open_interests.get(symbol, coin.max_len)
+                                )
+                                coin.extend_funding_rates(
+                                    await self._market_service.database.funding_rates.get(symbol, coin.max_len)
+                                )
 
-                                if task == DataType.OPEN_INTEREST:
-                                    coin.extend_open_interests(values)
+                    ws = await asyncio.to_thread(self._create_public_connection, chunk)
 
-                            self._market_service.writer.add_many(symbol, values)
+                    async with self._connection_lock:
+                        self._public_connections[ws] = set(chunk)
+                        self._ws_locks[ws] = asyncio.Lock()
 
-                        # Подписываемся на рыночные данные
-                        await self.subscribe_symbol(symbol)
+                    logger.info(f"WebSocket #{len(self._public_connections)}: {len(chunk)} symbols")
+        except Exception: # noqa:
+            logger.warning(f"Market stream stopped ...")
 
-            else:
-                ws = await asyncio.to_thread(self._create_public_connection, chunk)
-
-                async with self._connection_lock:
-                    self._public_connections[ws] = set(chunk)
-                    self._ws_locks[ws] = asyncio.Lock()
-
-                logger.info(f"WebSocket #{len(self._public_connections)}: {len(chunk)} symbols")
+            return None
 
         logger.info(f"Market stream started: {len(self._public_connections)} WebSockets")
 
@@ -1999,10 +2044,11 @@ class TradingEngine(object):
         logger.info("Restarting trading engine...")
 
         await self.stop()
-        await self.start(symbols)
+        await self.start(symbols, True)
 
     async def close_active_positions(self, account: TradeAccount) -> bool:
         api = self._account_connections.get(account.id)
+
         if api is None:
             logger.error("API connection not found: account=%s", account.id)
             return False
@@ -2013,7 +2059,7 @@ class TradingEngine(object):
             logger.exception("Failed to synchronize positions: account=%s", account.id)
             return False
 
-        positions = await self._trade_data_service.get_active_positions(account.id)
+        positions = await self._trade_data_service.get_positions(account.id, is_active=True)
         success = True
 
         for position in positions:

@@ -81,6 +81,39 @@ class TradePositionRepository(object):
             await session.execute(delete(TradePositionDAO).where(TradePositionDAO.id == position_id))
             await session.commit()
 
+    async def get_positions(
+            self,
+            account_id: Optional[int] = None,
+            is_active: Optional[bool] = None,
+            limit: Optional[int] = None
+    ) -> list[TradePosition]:
+        async with self._session_factory() as session:
+            query = select(TradePositionDAO)
+
+            if account_id is not None:
+                query = query.where(TradePositionDAO.account_id == account_id)
+
+            if is_active is not None:
+                statuses = (
+                    (
+                        TradeStatus.OPENING,
+                        TradeStatus.OPEN,
+                        TradeStatus.CLOSING,
+                        TradeStatus.UNKNOWN
+                    )
+                    if is_active else (TradeStatus.CLOSED,)
+                )
+                query = query.where(TradePositionDAO.status.in_(statuses))
+
+            order_column = TradePositionDAO.created_at if is_active else TradePositionDAO.closed_at
+            query = query.order_by(order_column.desc())
+
+            if limit is not None:
+                query = query.limit(limit)
+
+            result = await session.scalars(query)
+            return [self._to_entity(model) for model in result.all()]
+
     async def get_active_positions(self, account_id: Optional[int] = None) -> list[TradePosition]:
         active_statuses = (
             TradeStatus.OPENING,
