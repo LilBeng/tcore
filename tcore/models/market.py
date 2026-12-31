@@ -65,6 +65,8 @@ class Ticker:
     symbol: str
 
     last_price: Decimal
+    bid_one_price: Decimal
+    ask_one_price: Decimal
     index_price: Decimal
     mark_price: Decimal
     prev_price_24h: Decimal
@@ -89,6 +91,8 @@ class Ticker:
             timestamp=timestamp,
             symbol=data["symbol"],
             last_price=Decimal(data["lastPrice"]),
+            bid_one_price=Decimal(data["bid1Price"]),
+            ask_one_price=Decimal(data["ask1Price"]),
             index_price=Decimal(data["indexPrice"]),
             mark_price=Decimal(data["markPrice"]),
             prev_price_24h=Decimal(data["prevPrice24h"]),
