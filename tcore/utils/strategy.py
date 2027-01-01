@@ -1,3 +1,4 @@
+import logging
 import math
 import uuid
 from abc import ABC, abstractmethod
@@ -9,9 +10,12 @@ from typing import Optional
 from tcore.models.coin import CoinSnapshot
 from tcore.models.enums import MarketInterval, DataType, OrderSide, PositionIdx
 from tcore.utils.enums import Operator
-from tcore.utils.indicator import calculate_ema, calculate_adx_series, calculate_chop
+from tcore.utils.indicator import calculate_ema, calculate_chop
 from tcore.utils.state import StrategyState
 from tcore.utils.validator import Condition
+
+
+_logger = logging.Logger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
@@ -29,7 +33,7 @@ class BaseStrategy(ABC):
             stop_loss: float,
             take_profit: float,
             interval: MarketInterval,
-            objects: tuple[Object]
+            objects: tuple[Object, ...]
     ) -> None:
         self._name = name
         self._side = side
@@ -69,7 +73,7 @@ class BaseStrategy(ABC):
         return PositionIdx.ONE_WAY
 
     @property
-    def objects(self) -> tuple[Object]:
+    def objects(self) -> tuple[Object, ...]:
         return self._objects
 
     @staticmethod
@@ -99,43 +103,37 @@ class LongStrategy(BaseStrategy):
             stop_loss: float,
             take_profit: float,
             interval: MarketInterval = MarketInterval.M1,
-            objects: tuple[Object] = (
+            objects: tuple[Object, ...] = (
                     Object(DataType.KLINE, MarketInterval.H4, 260),
                     Object(DataType.KLINE, MarketInterval.M1, 50)
             ),
-            max_history_length: int = 250,
             min_history_length: int = 50,
             ema_fast: int = 20,
             ema_slow: int = 50,
-            adx_period: int = 14,
-            adx_delta_period: int = 3,
             chop_period: int = 14,
-            volume_period: int = 20,
             entry_min: float = 0.01,
             entry_max: float = 0.03,
+            slip: float = 0.0005,
             chop_condition: Condition = Condition(Operator.GE, 52),
             kline_age_condition: Condition = Condition(Operator.GE, timedelta(minutes=120))
     ) -> None:
-        super().__init__( "Long strategy", OrderSide.BUY, stop_loss, take_profit, interval, objects)
-        self._max_history_length = max_history_length
+        super().__init__("Long strategy", OrderSide.BUY, stop_loss, take_profit, interval, objects)
         self._min_history_length = min_history_length
         self._ema_fast = ema_fast
         self._ema_slow = ema_slow
-        self._adx_period = adx_period
-        self._adx_delta_period = adx_delta_period
         self._chop_period = chop_period
-        self._volume_period = volume_period
         self._entry_min = entry_min
         self._entry_max = entry_max
+        self._slip = slip
         self._chop_condition = chop_condition
         self._kline_age_condition = kline_age_condition
 
         self._states: dict[str, tuple[datetime, StrategyState]] = {}
 
     def execute(self, snapshot: CoinSnapshot) -> bool:
-        price = float(snapshot.ticker.last_price)
-        ask = float(snapshot.ticker.ask_one_price)
-        bid = float(snapshot.ticker.bid_one_price)
+        price = snapshot.ticker.last_price
+        ask = snapshot.ticker.ask_one_price
+        bid = snapshot.ticker.bid_one_price
 
         # Проверка цены и лучших цен в стакане
         if not all(math.isfinite(value) and value > 0 for value in (price, ask, bid)):
@@ -161,10 +159,9 @@ class LongStrategy(BaseStrategy):
         ema_fast = calculate_ema(closes, self._ema_fast)
         ema_slow = calculate_ema(closes, self._ema_slow)
 
-        adx_values = calculate_adx_series(closed_klines, self._adx_period)
         chop = calculate_chop(closed_klines, self._chop_period)
 
-        if ema_fast is None or ema_slow is None or len(adx_values) < (self._adx_delta_period + 1) or chop is None:
+        if ema_fast is None or ema_slow is None or chop is None:
             return False
 
         # Фильтрация chop и время жизни активной свечи
@@ -172,18 +169,12 @@ class LongStrategy(BaseStrategy):
         if not self._chop_condition.check(chop) or not self._kline_age_condition.check(age_timedelta):
             return False
 
-        adx = adx_values[-1]
-
-        # Разница три свечи назад
-        adx_delta = adx_values[-1] - adx_values[-(self._adx_delta_period + 1)]
-
         # Коэффициенты сглаживания EMA
-        fast_alpha = Decimal(2 / (self._ema_fast + 1))
-        slow_alpha = Decimal(2 / (self._ema_slow + 1))
+        fast_alpha = Decimal(2) / Decimal(self._ema_fast + 1)
+        slow_alpha = Decimal(2) / Decimal(self._ema_slow + 1)
 
         cross = ((1 - slow_alpha) * ema_slow - (1 - fast_alpha) * ema_fast) / (fast_alpha - slow_alpha)
         level = (1 - fast_alpha) * ema_fast + fast_alpha * cross
-        average_volume = sum(k.close for k in closed_klines[-self._volume_period:]) / self._volume_period
 
         if ema_fast > ema_slow or level <= 0:
             return False
@@ -214,6 +205,35 @@ class LongStrategy(BaseStrategy):
         if price < level * Decimal(1 + self._entry_min):
             return False
 
+        current_ema_fast = ema_fast + (active_kline.close - ema_fast) * Decimal(2) / Decimal(self._ema_fast + 1)
+        current_ema_slow = ema_slow + (active_kline.close - ema_slow) * Decimal(2) / Decimal(self._ema_slow + 1)
+
+        rise = active_kline.close / level - 1
+
+        if current_ema_fast <= current_ema_slow:
+            self._states[snapshot.symbol] = (active_kline.timestamp, StrategyState.BELOW)
+            return False
+
+        if rise > self._entry_max:
+            self._states[snapshot.symbol] = (active_kline.timestamp, StrategyState.MISSED)
+            return False
+
+        # Текущая H4 должна быть зелёной, а отклонение от level в пределах допуска.
+        if not (self._entry_min <= rise <= self._entry_max and active_kline.close > active_kline.open):
+            return False
+
+        entry_price = ask * Decimal(1 + self._slip)
+
+        if not (
+                level * Decimal(1 + self._entry_min) <= entry_price <= level * Decimal(1 + self._entry_max)
+                and level * Decimal(1 + self._entry_min) <= price <= level * Decimal(1 + self._entry_max)
+                and price > max(cross, active_kline.open)
+        ):
+            return False
+
+        self._states[snapshot.symbol] = (active_kline.timestamp, StrategyState.ENTERED)
+
+        _logger.info("[%s] Signal created: level=%.8g price=%.8g rise=%.5f", snapshot.symbol, level, price, rise)
         return True
 
 
@@ -222,8 +242,23 @@ class ShortStrategy(BaseStrategy):
             self,
             stop_loss: float,
             take_profit: float,
-            objects: tuple[Object],
-            interval: MarketInterval,
+            interval: MarketInterval = MarketInterval.M1,
+            objects: tuple[Object, ...] = (
+                    Object(DataType.KLINE, MarketInterval.H4, 260),
+                    Object(DataType.KLINE, MarketInterval.M1, 50)
+            ),
+            max_history_length: int = 250,
+            min_history_length: int = 50,
+            ema_fast: int = 20,
+            ema_slow: int = 50,
+            adx_period: int = 14,
+            adx_delta_period: int = 3,
+            chop_period: int = 14,
+            volume_period: int = 20,
+            entry_min: float = 0.01,
+            entry_max: float = 0.03,
+            chop_condition: Condition = Condition(Operator.GE, 52),
+            kline_age_condition: Condition = Condition(Operator.GE, timedelta(minutes=120))
     ) -> None:
         super().__init__("Short strategy", OrderSide.SELL, stop_loss, take_profit, interval, objects)
 
