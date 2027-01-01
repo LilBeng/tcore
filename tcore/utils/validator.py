@@ -1,6 +1,5 @@
 from dataclasses import dataclass, field
-from decimal import Decimal
-from typing import Union
+from typing import Union, Any
 
 from tcore.models.coin import Coin
 from tcore.utils.enums import Operator
@@ -9,9 +8,9 @@ from tcore.utils.enums import Operator
 @dataclass(slots=True)
 class Condition:
     operator: Operator
-    value: Union[int, float, Decimal]
+    value: Union[Any]
 
-    def check(self, other: Union[int, float, Decimal]) -> bool:
+    def check(self, other: Union[Any]) -> bool:
         return self.operator.value(other, self.value)
 
 
@@ -19,7 +18,7 @@ class Condition:
 class Validator:
     conditions: list[Condition] = field(default_factory=list)
 
-    def validate(self, value: Union[int, float, Decimal]) -> bool:
+    def validate(self, value: Union[Any]) -> bool:
         if self.conditions:
             return all(condition.check(value) for condition in self.conditions)
         return True

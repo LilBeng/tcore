@@ -1,5 +1,5 @@
+
 from decimal import Decimal, ROUND_DOWN
-from math import sqrt
 from typing import Optional
 
 from tcore.models.account import TradeAccount
@@ -8,9 +8,13 @@ from tcore.models.market import Kline, Instrument
 from tcore.models.trading import WalletBalance
 
 
-def calculate_sma(values: list[Decimal], period: int) -> list[Decimal]:
+def _validate_period(period: int) -> None:
     if period <= 0:
         raise ValueError(f"period must be positive, got {period}")
+
+
+def calculate_sma(values: list[Decimal], period: int) -> list[Decimal]:
+    _validate_period(period)
 
     result = []
     window_sum = Decimal(0)
@@ -29,11 +33,13 @@ def calculate_sma(values: list[Decimal], period: int) -> list[Decimal]:
 
 
 def calculate_ema(values: list[Decimal], period: int) -> Optional[Decimal]:
+    _validate_period(period)
+
     if len(values) < period:
         return None
 
     result = sum(values[:period], Decimal(0)) / period
-    multiplier = Decimal(2) / (period + 1)
+    multiplier = Decimal(2) / Decimal(period + 1)
 
     for value in values[period:]:
         result += (value - result) * multiplier
@@ -41,36 +47,78 @@ def calculate_ema(values: list[Decimal], period: int) -> Optional[Decimal]:
     return result
 
 
+def calculate_chop(klines: list[Kline], period: int) -> Optional[Decimal]:
+    _validate_period(period)
+
+    if len(klines) < period + 1:
+        return None
+
+    window = klines[-period:]
+    tr_sum = Decimal(0)
+
+    for current, previous in zip(window, klines[-period - 1:-1]):
+        tr_sum += max(
+            current.high - current.low,
+            abs(current.high - previous.close),
+            abs(current.low - previous.close)
+        )
+
+    highest = max(k.high for k in window)
+    lowest = min(k.low for k in window)
+    span = highest - lowest
+
+    if span <= 0 or tr_sum <= 0:
+        return None
+
+    return Decimal(100) * (tr_sum / span).ln() / Decimal(period).ln()
+
+
 def calculate_rsi(values: list[Decimal], period: int = 14) -> Optional[Decimal]:
+    _validate_period(period)
+
     if len(values) < period + 1:
         return None
 
     gains, losses = [], []
-    for i in range(1, len(values)):
-        change = values[i] - values[i - 1]
+
+    for previous, current in zip(values, values[1:]):
+        change = current - previous
         gains.append(max(change, Decimal(0)))
         losses.append(max(-change, Decimal(0)))
 
     avg_gain = sum(gains[:period], Decimal(0)) / period
     avg_loss = sum(losses[:period], Decimal(0)) / period
 
-    for i in range(period, len(gains)):
-        avg_gain = (avg_gain * (period - 1) + gains[i]) / period
-        avg_loss = (avg_loss * (period - 1) + losses[i]) / period
+    for gain, loss in zip(gains[period:], losses[period:]):
+        avg_gain = (avg_gain * (period - 1) + gain) / period
+        avg_loss = (avg_loss * (period - 1) + loss) / period
+
+    if avg_gain == 0 and avg_loss == 0:
+        return Decimal(50)
 
     if avg_loss == 0:
-        return Decimal(100) if avg_gain else Decimal(50)
+        return Decimal(100)
+
+    if avg_gain == 0:
+        return Decimal(0)
 
     rs = avg_gain / avg_loss
     return Decimal(100) - Decimal(100) / (Decimal(1) + rs)
 
 
 def calculate_macd(
-        values: list[Decimal],
-        fast: int = 12,
-        slow: int = 26,
-        signal: int = 9
+    values: list[Decimal],
+    fast: int = 12,
+    slow: int = 26,
+    signal: int = 9
 ) -> Optional[tuple[Decimal, Decimal, Decimal]]:
+    _validate_period(fast)
+    _validate_period(slow)
+    _validate_period(signal)
+
+    if fast >= slow:
+        raise ValueError("fast must be less than slow")
+
     if len(values) < slow + signal - 1:
         return None
 
@@ -80,8 +128,8 @@ def calculate_macd(
     fast_value = sum(values[:fast], Decimal(0)) / fast
     slow_value = sum(values[:slow], Decimal(0)) / slow
 
-    fast_mult = Decimal(2) / (fast + 1)
-    slow_mult = Decimal(2) / (slow + 1)
+    fast_mult = Decimal(2) / Decimal(fast + 1)
+    slow_mult = Decimal(2) / Decimal(slow + 1)
 
     for i, close in enumerate(values):
         if i >= fast:
@@ -109,49 +157,64 @@ def calculate_macd(
 
 
 def calculate_mfi(klines: list[Kline], period: int = 14) -> Optional[Decimal]:
+    _validate_period(period)
+
     if len(klines) < period + 1:
         return None
 
-    values = []
+    values = [
+        ((k.high + k.low + k.close) / Decimal(3), k.volume)
+        for k in klines
+    ]
 
-    for k in klines:
-        typical = (k.high + k.low + k.close) / 3
-        values.append((typical, typical * k.volume))
+    positive = Decimal(0)
+    negative = Decimal(0)
 
-    positive = negative = Decimal(0)
-
-    for i in range(-period, 0):
-        current_price, flow = values[i]
+    for i in range(len(values) - period, len(values)):
+        current_price, volume = values[i]
         previous_price = values[i - 1][0]
 
+        money_flow = current_price * volume
+
         if current_price > previous_price:
-            positive += flow
+            positive += money_flow
         elif current_price < previous_price:
-            negative += flow
+            negative += money_flow
+
+    if positive == 0 and negative == 0:
+        return Decimal(50)
 
     if negative == 0:
         return Decimal(100)
+
+    if positive == 0:
+        return Decimal(0)
 
     ratio = positive / negative
     return Decimal(100) - Decimal(100) / (Decimal(1) + ratio)
 
 
 def calculate_cci(klines: list[Kline], period: int = 20) -> Optional[Decimal]:
+    _validate_period(period)
+
     if len(klines) < period:
         return None
 
-    values = [(k.high + k.low + k.close) / 3 for k in klines[-period:]]
+    values = [
+        (k.high + k.low + k.close) / Decimal(3)
+        for k in klines[-period:]
+    ]
 
     mean = sum(values, Decimal(0)) / period
     deviation = sum(
-        (abs(v - mean) for v in values),
+        (abs(value - mean) for value in values),
         Decimal(0)
     ) / period
 
     if deviation == 0:
         return Decimal(0)
 
-    return (values[-1] - mean) / (Decimal(0.015) * deviation)
+    return (values[-1] - mean) / (Decimal("0.015") * deviation)
 
 
 def calculate_bollinger_bands(
@@ -159,17 +222,37 @@ def calculate_bollinger_bands(
     period: int = 20,
     deviations: Decimal = Decimal(2)
 ) -> Optional[tuple[Decimal, Decimal, Decimal]]:
+    _validate_period(period)
+
+    if deviations < 0:
+        raise ValueError("deviations must be non-negative")
+
     if len(values) < period:
         return None
 
-    middle = sum(values[-period:], Decimal(0)) / period
-    variance = sum((x - middle) ** 2 for x in values[-period:]) / period
-    std = Decimal(sqrt(variance))
+    window = values[-period:]
+    middle = sum(window, Decimal(0)) / period
 
-    return middle + deviations * std, middle, middle - deviations * std
+    variance = sum(
+        ((value - middle) ** 2 for value in window),
+        Decimal(0)
+    ) / period
+
+    std = variance.sqrt()
+
+    return (
+        middle + deviations * std,
+        middle,
+        middle - deviations * std
+    )
 
 
-def calculate_williams_r(klines: list[Kline], period: int = 14) -> Optional[Decimal]:
+def calculate_williams_r(
+    klines: list[Kline],
+    period: int = 14
+) -> Optional[Decimal]:
+    _validate_period(period)
+
     if len(klines) < period:
         return None
 
@@ -183,49 +266,63 @@ def calculate_williams_r(klines: list[Kline], period: int = 14) -> Optional[Deci
     return Decimal(-100) * (highest - values[-1].close) / (highest - lowest)
 
 
-def calculate_stoch_rsi(values: list[Decimal], period: int = 14) -> Optional[Decimal]:
+def calculate_stoch_rsi(
+    values: list[Decimal],
+    period: int = 14
+) -> Optional[Decimal]:
+    _validate_period(period)
+
     if len(values) < period * 2:
         return None
 
     gains, losses = [], []
 
-    for i in range(1, len(values)):
-        change = values[i] - values[i - 1]
+    for previous, current in zip(values, values[1:]):
+        change = current - previous
         gains.append(max(change, Decimal(0)))
         losses.append(max(-change, Decimal(0)))
 
     avg_gain = sum(gains[:period], Decimal(0)) / period
     avg_loss = sum(losses[:period], Decimal(0)) / period
-    rsi_values = []
 
     def calc_rsi(gain: Decimal, loss: Decimal) -> Decimal:
+        if gain == 0 and loss == 0:
+            return Decimal(50)
+
         if loss == 0:
-            return Decimal(100) if gain else Decimal(50)
+            return Decimal(100)
 
-        return Decimal(100) - Decimal(100) / (Decimal(1) + gain / loss)
+        if gain == 0:
+            return Decimal(0)
 
-    rsi_values.append(calc_rsi(avg_gain, avg_loss))
+        rs = gain / loss
+        return Decimal(100) - Decimal(100) / (Decimal(1) + rs)
 
-    for i in range(period, len(gains)):
-        avg_gain = (avg_gain * (period - 1) + gains[i]) / period
-        avg_loss = (avg_loss * (period - 1) + losses[i]) / period
+    rsi_values = [calc_rsi(avg_gain, avg_loss)]
+
+    for gain, loss in zip(gains[period:], losses[period:]):
+        avg_gain = (avg_gain * (period - 1) + gain) / period
+        avg_loss = (avg_loss * (period - 1) + loss) / period
         rsi_values.append(calc_rsi(avg_gain, avg_loss))
 
     if len(rsi_values) < period:
         return None
 
-    values = rsi_values[-period:]
-    low, high = min(values), max(values)
+    window = rsi_values[-period:]
+    lowest = min(window)
+    highest = max(window)
 
-    if high == low:
+    if highest == lowest:
         return Decimal(0)
 
-    return (values[-1] - low) / (high - low)
+    return (window[-1] - lowest) / (highest - lowest)
 
 
-def calculate_adx(klines: list[Kline], period: int = 14) -> Optional[Decimal]:
+def calculate_adx_series(klines: list[Kline], period: int) -> list[Decimal]:
+    _validate_period(period)
+
     if len(klines) < period * 2:
-        return None
+        return []
 
     trs, plus_dms, minus_dms = [], [], []
 
@@ -235,13 +332,15 @@ def calculate_adx(klines: list[Kline], period: int = 14) -> Optional[Decimal]:
             abs(current.high - previous.close),
             abs(current.low - previous.close)
         )
-
         up = current.high - previous.high
         down = previous.low - current.low
 
+        plus_dm = up if up > down and up > 0 else Decimal(0)
+        minus_dm = down if down > up and down > 0 else Decimal(0)
+
         trs.append(tr)
-        plus_dms.append(up if up > down and up > 0 else Decimal(0))
-        minus_dms.append(down if down > up and down > 0 else Decimal(0))
+        plus_dms.append(plus_dm)
+        minus_dms.append(minus_dm)
 
     atr = sum(trs[:period], Decimal(0)) / period
     plus_dm = sum(plus_dms[:period], Decimal(0)) / period
@@ -249,7 +348,7 @@ def calculate_adx(klines: list[Kline], period: int = 14) -> Optional[Decimal]:
 
     dx_values = []
 
-    def dx() -> Decimal:
+    def calculate_dx() -> Decimal:
         if atr == 0:
             return Decimal(0)
 
@@ -262,23 +361,29 @@ def calculate_adx(klines: list[Kline], period: int = 14) -> Optional[Decimal]:
 
         return Decimal(100) * abs(plus_di - minus_di) / total
 
-    dx_values.append(dx())
+    dx_values.append(calculate_dx())
 
     for i in range(period, len(trs)):
         atr = (atr * (period - 1) + trs[i]) / period
         plus_dm = (plus_dm * (period - 1) + plus_dms[i]) / period
         minus_dm = (minus_dm * (period - 1) + minus_dms[i]) / period
-        dx_values.append(dx())
+
+        dx_values.append(calculate_dx())
 
     if len(dx_values) < period:
-        return None
+        return []
 
-    result = sum(dx_values[:period], Decimal(0)) / period
+    adx_values = [sum(dx_values[:period], Decimal(0)) / period]
 
     for value in dx_values[period:]:
-        result = (result * (period - 1) + value) / period
+        adx_values.append((adx_values[-1] * (period - 1) + value) / period)
 
-    return result
+    return adx_values
+
+
+def calculate_adx(klines: list[Kline], period: int) -> Optional[Decimal]:
+    values = calculate_adx_series(klines, period)
+    return values[-1] if values else None
 
 
 def calculate_qty(
@@ -290,29 +395,29 @@ def calculate_qty(
     side: OrderSide
 ) -> Optional[Decimal]:
 
+    if entry_price <= 0 or stop_loss <= 0:
+        return None
+
     if side == OrderSide.BUY and stop_loss >= entry_price:
         return None
 
     if side == OrderSide.SELL and stop_loss <= entry_price:
         return None
 
-    # Проверяем цены.
-    if entry_price <= 0 or stop_loss <= 0 or entry_price == stop_loss:
+    if side not in (OrderSide.BUY, OrderSide.SELL):
         return None
 
-    # Проверяем баланс.
     equity = balance.total_equity
+
     if equity <= 0:
         return None
 
-    # Параметры управления риском.
     risk_percent = Decimal(str(account.risk_percent))
     max_position_percent = Decimal(str(account.max_position_percent))
 
     if risk_percent <= 0 or max_position_percent <= 0:
         return None
 
-    # Параметры инструмента.
     lot_filter = instrument.lot_size_filter
 
     min_qty = lot_filter.min_qty
@@ -322,26 +427,17 @@ def calculate_qty(
     if min_qty <= 0 or max_qty <= 0 or qty_step <= 0:
         return None
 
-    # Допустимый убыток по Stop Loss.
-    risk_amount = equity * risk_percent / Decimal("100")
-
-    # Объём с учётом риска.
+    risk_amount = equity * risk_percent / Decimal(100)
     price_distance = abs(entry_price - stop_loss)
+
     qty_by_risk = risk_amount / price_distance
 
-    # Максимальная стоимость позиции.
-    max_position_value = equity * max_position_percent / Decimal("100")
-
-    # Объём с учётом ограничения размера позиции.
+    max_position_value = equity * max_position_percent / Decimal(100)
     qty_by_position = max_position_value / entry_price
 
-    # Выбираем минимальный объём.
     qty = min(qty_by_risk, qty_by_position, max_qty)
-
-    # Округляем вниз по шагу количества.
     qty = (qty / qty_step).to_integral_value(rounding=ROUND_DOWN) * qty_step
 
-    # Проверяем минимальный объём.
     if qty < min_qty:
         return None
 
@@ -351,28 +447,16 @@ def calculate_qty(
 def calculate_stop_loss_take_profit(
     side: OrderSide,
     entry_price: Decimal,
-    stop_loss_percent: Decimal,
-    take_profit_percent: Decimal
+    stop_loss: Decimal,
+    take_profit: Decimal
 ) -> Optional[tuple[Decimal, Decimal]]:
-
-    if entry_price <= 0:
+    if entry_price <= 0 or stop_loss <= 0 or take_profit <= 0:
         return None
-
-    if stop_loss_percent <= 0 or take_profit_percent <= 0:
-        return None
-
-    sl_percent = stop_loss_percent / Decimal("100")
-    tp_percent = take_profit_percent / Decimal("100")
 
     if side == OrderSide.BUY:
-        stop_loss = entry_price * (Decimal("1") - sl_percent)
-        take_profit = entry_price * (Decimal("1") + tp_percent)
+        return entry_price * (1 - stop_loss), entry_price * (1 + take_profit)
 
-    elif side == OrderSide.SELL:
-        stop_loss = entry_price * (Decimal("1") + sl_percent)
-        take_profit = entry_price * (Decimal("1") - tp_percent)
+    if side == OrderSide.SELL:
+        return entry_price * (1 + stop_loss), entry_price * (1 - take_profit)
 
-    else:
-        return None
-
-    return stop_loss, take_profit
+    return None

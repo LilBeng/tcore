@@ -147,14 +147,6 @@ class DataType(int, Enum):
     CVD = 3
 
 
-class ValueType(int, Enum):
-    PRICE = 0
-    VOLUME_SMA_9 = 1
-    OPEN_INTEREST = 2
-    FUNDING_RATE = 3
-    CVD = 4
-
-
 class EventCode(Enum):
     WAITING = 0
     OPEN = 1

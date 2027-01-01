@@ -588,24 +588,16 @@ class TradingEngine(object):
             logger.warning("[%s] Invalid market price: %s", symbol, last_price)
             return
 
-        side = strategy.side
-        sl_percent = Decimal(str(strategy.stop_loss_percent))
-        tp_percent = Decimal(str(strategy.take_profit_percent))
-
-        if sl_percent <= 0 or tp_percent <= 0:
-            logger.error("[%s] Invalid SL/TP percentages", symbol)
-            return
-
         tick_size = coin.instrument.price_filter.tick_size
         if tick_size <= 0:
             logger.error("[%s] Invalid tick_size: %s", symbol, tick_size)
             return
 
         levels = calculate_stop_loss_take_profit(
-            side=side,
+            side=strategy.side,
             entry_price=last_price,
-            stop_loss_percent=sl_percent,
-            take_profit_percent=tp_percent
+            stop_loss=Decimal(strategy.stop_loss),
+            take_profit=Decimal(strategy.take_profit)
         )
 
         if levels is None:
@@ -614,16 +606,16 @@ class TradingEngine(object):
 
         stop_loss, take_profit = levels
 
-        if side == OrderSide.BUY:
+        if strategy.side == OrderSide.BUY:
             stop_loss = (stop_loss / tick_size).to_integral_value(rounding=ROUND_DOWN) * tick_size
             take_profit = (take_profit / tick_size).to_integral_value(rounding=ROUND_UP) * tick_size
             valid_levels = stop_loss < last_price < take_profit
-        elif side == OrderSide.SELL:
+        elif strategy.side == OrderSide.SELL:
             stop_loss = (stop_loss / tick_size).to_integral_value(rounding=ROUND_UP) * tick_size
             take_profit = (take_profit / tick_size).to_integral_value(rounding=ROUND_DOWN) * tick_size
             valid_levels = take_profit < last_price < stop_loss
         else:
-            logger.error("[%s] Unsupported order side: %s", symbol, side)
+            logger.error("[%s] Unsupported order side: %s", symbol, strategy.side)
             return
 
         if not valid_levels:
@@ -669,7 +661,7 @@ class TradingEngine(object):
                 account=account,
                 instrument=coin.instrument,
                 balance=balance,
-                side=side,
+                side=strategy.side,
                 entry_price=last_price,
                 stop_loss=stop_loss
             )
@@ -685,7 +677,7 @@ class TradingEngine(object):
                 account_id=account_id,
                 symbol=symbol,
                 category=self._config.category,
-                side=side,
+                side=strategy.side,
                 position_idx=strategy.position_idx,
                 status=TradeStatus.OPENING,
                 entry_price=last_price,
@@ -700,7 +692,7 @@ class TradingEngine(object):
             try:
                 receipt = await api.place_market_order(
                     symbol=symbol,
-                    side=side,
+                    side=strategy.side,
                     qty=qty,
                     position_idx=strategy.position_idx,
                     order_link_id=position_id,
