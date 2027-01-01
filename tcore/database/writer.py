@@ -1,3 +1,4 @@
+
 import asyncio
 import logging
 from collections import defaultdict
@@ -10,20 +11,23 @@ from tcore.database.repositories import (
     KlineRepository,
     OpenInterestRepository
 )
+from tcore.models.enums import MarketInterval
 from tcore.models.market import Kline, OpenInterest, FundingRate, CVD
 
 logger = logging.getLogger(__name__)
 
 Record: TypeAlias = Union[Kline, OpenInterest, FundingRate, CVD]
+BufferKey: TypeAlias = tuple[str, MarketInterval, type[Record]]
 
 
 @dataclass(slots=True)
 class DatabaseRecord:
     symbol: str
+    interval: MarketInterval
     data: Record
 
 
-class MarketDataDBWriter(object):
+class MarketDataDBWriter:
     def __init__(
         self,
         kline_repository: KlineRepository,
@@ -44,18 +48,18 @@ class MarketDataDBWriter(object):
         self._flush_interval = flush_interval
 
         self._queue: asyncio.Queue[DatabaseRecord] = asyncio.Queue()
-        self._buffers: defaultdict[tuple[str, type[Record]], list[Record]] = defaultdict(list)
+        self._buffers: defaultdict[BufferKey, list[Record]] = defaultdict(list)
 
         self._task: Optional[asyncio.Task] = None
 
-    def add(self, symbol: str, data: Record) -> None:
-        self._queue.put_nowait(DatabaseRecord(symbol, data))
+    def add(self, symbol: str, interval: MarketInterval, data: Record) -> None:
+        self._queue.put_nowait(DatabaseRecord(symbol, interval, data))
 
-    def add_many(self, symbol: str, data: list[Record]) -> None:
+    def add_many(self, symbol: str, interval: MarketInterval, data: list[Record]) -> None:
         for record in data:
-            self._queue.put_nowait(DatabaseRecord(symbol, record))
+            self._queue.put_nowait(DatabaseRecord(symbol, interval, record))
 
-    async def write_many(self, symbol: str, data: list[Record]) -> None:
+    async def write_many(self, symbol: str, interval: MarketInterval, data: list[Record]) -> None:
         if not data:
             return
 
@@ -69,26 +73,27 @@ class MarketDataDBWriter(object):
 
             for start in range(0, len(records), self._buffer_size):
                 batch = records[start:start + self._buffer_size]
-                await repository.add_many(symbol, batch)
+                await repository.add_many(symbol, interval, batch)
 
-    async def flush(self, symbol: str) -> None:
-        for (buffer_symbol, data_type), buffer in list(self._buffers.items()):
-            if buffer_symbol != symbol or not buffer:
+    async def flush(self, symbol: str, interval: Optional[MarketInterval] = None) -> None:
+        for (buffer_symbol, buffer_interval, data_type), buffer in list(self._buffers.items()):
+            if buffer_symbol != symbol or (interval is not None and buffer_interval != interval):
                 continue
 
-            await self._flush_buffer(buffer_symbol, data_type, buffer)
+            if buffer:
+                await self._flush_buffer(buffer_symbol, buffer_interval, data_type, buffer)
 
     async def start(self) -> None:
         if self._task is not None:
-            return None
+            return
 
         self._task = asyncio.create_task(self._worker())
 
     async def stop(self) -> None:
-        logger.info("Stopping Market values database writer... ")
+        logger.info("Stopping Market values database writer...")
 
         if self._task is None:
-            return None
+            return
 
         await self._queue.join()
         await self._flush()
@@ -105,6 +110,7 @@ class MarketDataDBWriter(object):
     async def _worker(self) -> None:
         try:
             logger.info("Market values database writer started")
+
             while True:
                 try:
                     record = await asyncio.wait_for(
@@ -124,25 +130,37 @@ class MarketDataDBWriter(object):
             raise
 
     async def _add_to_buffer(self, record: DatabaseRecord) -> None:
-        key = (record.symbol, type(record.data))
-
+        key = (record.symbol, record.interval, type(record.data))
         buffer = self._buffers[key]
         buffer.append(record.data)
 
         if len(buffer) >= self._buffer_size:
-            await self._flush_buffer(record.symbol, type(record.data), buffer)
+            await self._flush_buffer(
+                record.symbol,
+                record.interval,
+                type(record.data),
+                buffer
+            )
 
     async def _flush(self) -> None:
-        logger.debug(f"Write {len(self._buffers)} values buffer to DB...")
-        for (symbol, data_type), buffer in list(self._buffers.items()):
-            if buffer:
-                await self._flush_buffer(symbol, data_type, buffer)
+        logger.debug("Write %s values buffers to DB...", len(self._buffers))
 
-    async def _flush_buffer(self, symbol: str, data_type: type[Record], buffer: list[Record]) -> None:
-        logger.debug(f"Write to DB: symbol={symbol}, type={data_type.__name__}, records={len(buffer)}")
+        for (symbol, interval, data_type), buffer in list(self._buffers.items()):
+            if buffer:
+                await self._flush_buffer(symbol, interval, data_type, buffer)
+
+    async def _flush_buffer(
+        self,
+        symbol: str,
+        interval: MarketInterval,
+        data_type: type[Record],
+        buffer: list[Record]
+    ) -> None:
+        logger.debug(
+            "Write to DB: symbol=%s, interval=%s, type=%s, records=%s",
+            symbol, interval.name, data_type.__name__, len(buffer)
+        )
 
         repository = self._repositories[data_type]
-
-        await repository.add_many(symbol, buffer)
-
+        await repository.add_many(symbol, interval, buffer)
         buffer.clear()

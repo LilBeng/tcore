@@ -7,7 +7,7 @@ from sqlalchemy.ext.asyncio import AsyncAttrs
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 from tcore.database.decorators import DecimalType, TimestampType
-from tcore.models.enums import Category, TradeStatus, PositionIdx, TradingMode, OrderSide
+from tcore.models.enums import Category, TradeStatus, PositionIdx, TradingMode, OrderSide, MarketInterval
 
 
 class Base(AsyncAttrs, DeclarativeBase):
@@ -18,6 +18,7 @@ class KlineObjectDAO(Base):
     __tablename__ = "klines"
 
     symbol: Mapped[str] = mapped_column(String(32), primary_key=True)
+    interval: Mapped[MarketInterval] = mapped_column(Enum(MarketInterval), primary_key=True)
     timestamp: Mapped[datetime] = mapped_column(TimestampType(), primary_key=True)
 
     open: Mapped[Decimal] = mapped_column(DecimalType())
@@ -32,6 +33,7 @@ class OpenInterestObjectDAO(Base):
     __tablename__ = "open_interests"
 
     symbol: Mapped[str] = mapped_column(String(32), primary_key=True)
+    interval: Mapped[MarketInterval] = mapped_column(Enum(MarketInterval), primary_key=True)
     timestamp: Mapped[datetime] = mapped_column(TimestampType(), primary_key=True)
 
     open_interest: Mapped[Decimal] = mapped_column(DecimalType())
@@ -42,6 +44,7 @@ class FundingRateObjectDAO(Base):
     __tablename__ = "funding_rates"
 
     symbol: Mapped[str] = mapped_column(String(32), primary_key=True)
+    interval: Mapped[MarketInterval] = mapped_column(Enum(MarketInterval), primary_key=True)
     timestamp: Mapped[datetime] = mapped_column(TimestampType(), primary_key=True)
 
     value: Mapped[Decimal] = mapped_column(DecimalType())
@@ -51,6 +54,7 @@ class CVDObjectDAO(Base):
     __tablename__ = "cvds"
 
     symbol: Mapped[str] = mapped_column(String(32), primary_key=True)
+    interval: Mapped[MarketInterval] = mapped_column(Enum(MarketInterval), primary_key=True)
     timestamp: Mapped[datetime] = mapped_column(TimestampType(), primary_key=True)
 
     open: Mapped[Decimal] = mapped_column(DecimalType())

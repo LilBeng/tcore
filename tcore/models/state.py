@@ -4,7 +4,7 @@ from datetime import datetime
 from decimal import Decimal
 from typing import Optional
 
-from tcore.models.enums import OrderSide
+from tcore.models.enums import OrderSide, MarketInterval
 from tcore.models.market import Kline, Ticker, Trade, CVD, FundingRate, OpenInterest
 
 _logger = logging.getLogger(__name__)
@@ -12,6 +12,8 @@ _logger = logging.getLogger(__name__)
 
 @dataclass(slots=True)
 class PeriodState:
+    symbol: str
+    interval: MarketInterval
     open_timestamp: datetime
     close_timestamp: datetime
 

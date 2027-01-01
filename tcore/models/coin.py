@@ -1,12 +1,10 @@
 from bisect import bisect_left
 from dataclasses import field, dataclass
-from datetime import datetime
 from operator import attrgetter
-from typing import Union, TypeAlias, Self, Optional
+from typing import Union, TypeAlias, Self
 
 from tcore.models.enums import DataType, MarketInterval
 from tcore.models.market import Kline, OpenInterest, FundingRate, CVD, Instrument, Ticker
-from tcore.utils.aggregator import DataAggregator
 
 Data: TypeAlias = Union[Kline, OpenInterest, FundingRate, CVD]
 
@@ -15,20 +13,19 @@ Data: TypeAlias = Union[Kline, OpenInterest, FundingRate, CVD]
 class Coin:
     instrument: Instrument
     ticker: Ticker
-    klines: list[Kline] = field(default_factory=list)
-    open_interests: list[OpenInterest] = field(default_factory=list)
-    funding_rates: list[FundingRate] = field(default_factory=list)
-    cvds: list[CVD] = field(default_factory=list)
-    max_len: int = 25_000
+    klines: dict[MarketInterval, list[Kline]] = field(default_factory=dict)
+    open_interests: dict[MarketInterval, list[OpenInterest]] = field(default_factory=dict)
+    funding_rates: dict[MarketInterval, list[FundingRate]] = field(default_factory=dict)
+    cvds: dict[MarketInterval, list[CVD]] = field(default_factory=dict)
+    max_len: int = 500
     is_actual: bool = True
 
     def set_max_len(self, max_len: int) -> None:
         self.max_len = max_len
 
-        self._trim(self.klines)
-        self._trim(self.open_interests)
-        self._trim(self.funding_rates)
-        self._trim(self.cvds)
+        for storage in (self.klines, self.open_interests, self.funding_rates, self.cvds):
+            for data in storage.values():
+                self._trim(data)
 
     def clear(self) -> None:
         self.klines.clear()
@@ -42,33 +39,43 @@ class Coin:
     def update_ticker(self, ticker: Ticker) -> None:
         self.ticker = ticker
 
-    def add_kline(self, kline: Kline) -> None:
-        self._add(self.klines, kline)
+    def add_kline(self, interval: MarketInterval, kline: Kline) -> None:
+        self._add(self.klines.setdefault(interval, []), kline)
 
-    def add_open_interest(self, data: OpenInterest) -> None:
-        self._add(self.open_interests, data)
+    def add_open_interest(self, interval: MarketInterval, data: OpenInterest) -> None:
+        self._add(self.open_interests.setdefault(interval, []), data)
 
-    def add_funding_rate(self, data: FundingRate) -> None:
-        self._add(self.funding_rates, data)
+    def add_funding_rate(self, interval: MarketInterval, data: FundingRate) -> None:
+        self._add(self.funding_rates.setdefault(interval, []), data)
 
-    def add_cvd(self, data: CVD) -> None:
-        self._add(self.cvds, data)
+    def add_cvd(self, interval: MarketInterval, data: CVD) -> None:
+        self._add(self.cvds.setdefault(interval, []), data)
 
-    def extend_klines(self, data: list[Kline]) -> None:
-        self.klines = self._merge(self.klines, data)
+    def extend_klines(self, interval: MarketInterval, data: list[Kline]) -> None:
+        self._extend(self.klines, interval, data)
 
-    def extend_open_interests(self, data: list[OpenInterest]) -> None:
-        self.open_interests = self._merge(self.open_interests, data)
+    def extend_open_interests(self, interval: MarketInterval, data: list[OpenInterest]) -> None:
+        self._extend(self.open_interests, interval, data)
 
-    def extend_funding_rates(self, data: list[FundingRate]) -> None:
-        self.funding_rates = self._merge(self.funding_rates, data)
+    def extend_funding_rates(self, interval: MarketInterval, data: list[FundingRate]) -> None:
+        self._extend(self.funding_rates, interval, data)
 
-    def extend_cvds(self, data: list[CVD]) -> None:
-        self.cvds = self._merge(self.cvds, data)
+    def extend_cvds(self, interval: MarketInterval, data: list[CVD]) -> None:
+        self._extend(self.cvds, interval, data)
+
+    def _extend(self, storage: dict, interval: MarketInterval, items: list[Data]) -> None:
+        if not items:
+            return
+
+        data = storage.setdefault(interval, [])
+        data[:] = self._merge(data, items)
 
     def _trim(self, data: list[Data]) -> None:
         if len(data) > self.max_len:
-            del data[:-self.max_len]
+            if self.max_len > 0:
+                del data[:-self.max_len]
+            else:
+                data.clear()
 
     def _add(self, data: list[Data], obj: Data) -> None:
         if not data or obj.timestamp > data[-1].timestamp:
@@ -88,7 +95,7 @@ class Coin:
 
     def _merge(self, data: list[Data], items: list[Data]) -> list[Data]:
         result = self._sorted(data, items)
-        return result[-self.max_len:]
+        return result[-self.max_len:] if self.max_len > 0 else []
 
     @staticmethod
     def _sorted(data: list[Data], items: list[Data]) -> list[Data]:
@@ -104,46 +111,31 @@ class Coin:
 class CoinSnapshot:
     symbol: str
     ticker: Ticker
-    klines: list[Kline]
-    open_interests: list[OpenInterest]
-    funding_rates: list[FundingRate]
-    cvds: list[CVD]
+    klines: dict[MarketInterval, list[Kline]]
+    open_interests: dict[MarketInterval, list[OpenInterest]]
+    funding_rates: dict[MarketInterval, list[FundingRate]]
+    cvds: dict[MarketInterval, list[CVD]]
 
     @classmethod
     def from_coin(cls, coin: Coin) -> Self:
         return cls(
             symbol=coin.instrument.symbol,
             ticker=coin.ticker,
-            klines=coin.klines.copy(),
-            open_interests=coin.open_interests.copy(),
-            funding_rates=coin.funding_rates.copy(),
-            cvds=coin.cvds.copy()
+            klines={interval: data.copy() for interval, data in coin.klines.items()},
+            open_interests={interval: data.copy() for interval, data in coin.open_interests.items()},
+            funding_rates={interval: data.copy() for interval, data in coin.funding_rates.items()},
+            cvds={interval: data.copy() for interval, data in coin.cvds.items()}
         )
 
-    @staticmethod
-    def _get_last_timestamp(array: list[Data]) -> Optional[datetime]:
-        if not array:
-            return None
-
-        if value := array[-1]:
-            return value.timestamp
-
-    def aggregate(self, data_type: DataType, interval: MarketInterval) -> list[Data]:
+    def get_data(self, data_type: DataType, interval: MarketInterval) -> list[Data]:
         match data_type:
             case DataType.KLINE:
-                return DataAggregator.klines(self.klines, interval)
+                return self.klines.get(interval, [])
             case DataType.OPEN_INTEREST:
-                return DataAggregator.open_interests(self.open_interests, interval)
+                return self.open_interests.get(interval, [])
             case DataType.FUNDING_RATE:
-                return DataAggregator.funding_rates(self.funding_rates, interval)
+                return self.funding_rates.get(interval, [])
             case DataType.CVD:
-                return DataAggregator.cvds(self.cvds, interval)
+                return self.cvds.get(interval, [])
 
         return []
-
-    def get_last_timestamp(self, data_type: DataType, interval: MarketInterval) -> Optional[datetime]:
-        if array := self.aggregate(data_type, interval):
-            return self._get_last_timestamp(array)
-    
-    def validate(self, timestamp: datetime, data_type: DataType, interval: MarketInterval) -> bool:
-        return self.get_last_timestamp(data_type, interval) == timestamp
