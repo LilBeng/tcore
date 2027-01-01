@@ -81,13 +81,12 @@ class TradingEngine(object):
         )
 
         # Queues
-        self._public_queue: asyncio.Queue[Optional[tuple[EventType, dict]]] = asyncio.Queue()
-        self._private_queue: asyncio.Queue[Optional[tuple[PrivateEventType, int, dict]]] = asyncio.Queue()
-        self._snapshot_queue: asyncio.Queue[Optional[CoinSnapshot]] = asyncio.Queue()
+        self._public_queue: asyncio.Queue[tuple[EventType, dict]] = asyncio.Queue()
+        self._private_queue: asyncio.Queue[tuple[PrivateEventType, int, dict]] = asyncio.Queue()
 
         # Workers
         self._market_data_task: Optional[asyncio.Task] = None
-        self._strategy_executor_task: Optional[asyncio.Task] = None
+        self._strategy_runnable_task: Optional[asyncio.Task] = None
         self._instruments_monitor_task: Optional[asyncio.Task] = None
         self._public_connection_monitor_task: Optional[asyncio.Task] = None
         self._private_connection_monitor_task: Optional[asyncio.Task] = None
@@ -174,6 +173,14 @@ class TradingEngine(object):
 
         return open_time, close_time
 
+    @staticmethod
+    async def _cancel_task(task: Optional[asyncio.Task]) -> None:
+        if task is None or task.done():
+            return
+
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
     def _enqueue(self, queue: asyncio.Queue, *items: Any) -> None:
         if self._loop is None or self._loop.is_closed():
             return None
@@ -228,10 +235,6 @@ class TradingEngine(object):
         new_close_timestamp = new_open_timestamp + timedelta(minutes=state.interval.value)
 
         state.close_period(new_open_timestamp, new_close_timestamp)
-
-        if coin := self._coins.get(state.symbol):
-            if coin.is_actual:
-                self._enqueue(self._snapshot_queue, CoinSnapshot.from_coin(coin))
 
     def _create_public_connection(self, symbols: list[str]) -> WebSocket:
         ws = WebSocket(
@@ -801,29 +804,48 @@ class TradingEngine(object):
             except Exception as exception:
                 logger.exception(f"Failed to update instruments: {exception}")
 
-    async def _worker_strategy_executor(self) -> None:
-        logger.info("Strategy executor worker started")
+    async def _run_strategy(self, strategy: BaseStrategy, snapshots) -> None:
+        logger.info(f"Run strategy (id={strategy.id}) ...")
 
-        while True:
-            snapshot = await self._snapshot_queue.get()
+        try:
+            tasks = [asyncio.to_thread(strategy.execute, snapshot) for snapshot in snapshots]
 
+            results = await asyncio.gather(*tasks)
+            for snapshot, flag in zip(snapshots, results):
+                if flag:
+                    await self._open_trade(strategy, snapshot.symbol)
+
+        except Exception as exception:
+            logger.exception(f"Strategy execution error: {exception}")
+
+    async def _worker_run_strategy(self) -> None:
+        last_checks = {}
+
+        while self._running:
             try:
-                if snapshot is None:
-                    return None
+                now = datetime.now(timezone.utc)
 
-                tasks = [asyncio.to_thread(strategy.execute, snapshot) for strategy in self._strategies]
+                for strategy in self._strategies:
+                    seconds = int(strategy.interval) * 60
+                    current = int(now.timestamp()) // seconds
 
-                results = await asyncio.gather(*tasks)
+                    if last_checks.get(strategy.id) == current:
+                        continue
 
-                for strategy, flag in zip(self._strategies, results):
-                    if flag:
-                        await self._open_trade(strategy, snapshot.symbol)
+                    last_checks[strategy.id] = current
 
-            except Exception as exception:
-                logger.exception(f"Strategy execution error: {exception}")
+                    await self._run_strategy(
+                        strategy,
+                        [CoinSnapshot.from_coin(coin) for coin in self._coins.values() if coin.is_actual]
+                    )
 
-            finally:
-                self._snapshot_queue.task_done()
+            except asyncio.CancelledError:
+                raise
+
+            except Exception: # noqa
+                logger.error("Strategy execution failed ...")
+
+            await asyncio.sleep(1)
 
     async def _worker_public_monitor_connections(self) -> None:
         logger.info("Public WebSocket watchdog started")
@@ -962,9 +984,6 @@ class TradingEngine(object):
             event = await self._private_queue.get()
 
             try:
-                if event is None:
-                    return None
-
                 private_event_type, account_id, msg = event
 
                 if private_event_type == PrivateEventType.POSITION:
@@ -1795,7 +1814,6 @@ class TradingEngine(object):
             f"Starting market stream: "
             f"{len(symbols_to_subscribe)} symbols, "
             f"{sum([coin.is_actual for coin in self._coins.values()])} actual symbols, "
-            f"market interval={self._config.interval.value}m, "
             f"chunk={self._config.max_subscribe_size}"
         )
 
@@ -1814,9 +1832,9 @@ class TradingEngine(object):
             name="position-monitor-worker"
         )
 
-        self._strategy_executor_task = asyncio.create_task(
-            self._worker_strategy_executor(),
-            name="strategy-executor-worker"
+        self._strategy_runnable_task = asyncio.create_task(
+            self._worker_run_strategy(),
+            name="strategy-runnable-worker"
         )
 
         self._private_connection_monitor_task = asyncio.create_task(
@@ -1946,7 +1964,7 @@ class TradingEngine(object):
 
                     logger.info(f"WebSocket #{len(self._public_connections)}: {len(chunk)} symbols")
         except Exception:  # noqa:
-            logger.exception(f"Market stream stopped ...")
+            logger.warning(f"Market stream stopped ...")
 
             return None
 
@@ -1954,63 +1972,50 @@ class TradingEngine(object):
 
     async def stop(self) -> None:
         if not self._running:
-            return None
+            return
 
-        logger.info("Stopping market data stream...")
-
+        logger.info("Stopping trading engine...")
         self._running = False
 
+        tasks = (
+            self._strategy_runnable_task,
+            self._instruments_monitor_task,
+            self._private_connection_monitor_task,
+            self._public_connection_monitor_task,
+            self._position_monitor_task,
+            self._market_data_task
+        )
+
+        for task in tasks:
+            await self._cancel_task(task)
+
+        self._strategy_runnable_task = None
+        self._instruments_monitor_task = None
+        self._private_connection_monitor_task = None
+        self._public_connection_monitor_task = None
+        self._position_monitor_task = None
+        self._market_data_task = None
+
+        # Останавливаем задачи закрытия позиций.
         close_tasks = list(self._position_close_tasks.values())
         for task in close_tasks:
             task.cancel()
+
         if close_tasks:
             await asyncio.gather(*close_tasks, return_exceptions=True)
+
         self._position_close_tasks.clear()
-
-        # Останавливаем приватный watchdog.
-        if self._private_connection_monitor_task is not None:
-            self._private_connection_monitor_task.cancel()
-
-            try:
-                await self._private_connection_monitor_task
-            except asyncio.CancelledError:
-                pass
-
-            self._private_connection_monitor_task = None
 
         # Закрываем приватные WebSocket.
         for account_id, ws in list(self._private_connections.items()):
             try:
                 await asyncio.to_thread(ws.exit)
-            except Exception:  # noqa
+            except Exception: # noqa
                 logger.exception("Error closing private WebSocket: account=%s", account_id)
 
         self._private_connections.clear()
         self._private_ws_down_since.clear()
         self._private_ws_retry_after.clear()
-
-        # Дожидаемся обработки уже полученных приватных событий.
-        if self._position_monitor_task is not None:
-            await self._private_queue.join()
-            await self._private_queue.put(None)
-            await self._position_monitor_task
-            self._position_monitor_task = None
-
-        # Останавливаем обновление инструментов.
-        if self._instruments_monitor_task is not None:
-            self._instruments_monitor_task.cancel()
-
-            try:
-                await self._instruments_monitor_task
-            except asyncio.CancelledError:
-                pass
-
-            self._instruments_monitor_task = None
-
-        # Останавливаем публичный watchdog.
-        if self._public_connection_monitor_task is not None:
-            await self._public_connection_monitor_task
-            self._public_connection_monitor_task = None
 
         # Закрываем публичные WebSocket.
         async with self._connection_lock:
@@ -2023,7 +2028,7 @@ class TradingEngine(object):
             async with ws_lock:
                 try:
                     await asyncio.to_thread(ws.exit)
-                except Exception:  # noqa
+                except Exception: # noqa
                     logger.exception("Error closing public WebSocket")
 
         async with self._connection_lock:
@@ -2032,22 +2037,7 @@ class TradingEngine(object):
             self._public_ws_down_since.clear()
             self._public_ws_retry_after.clear()
 
-        # Завершаем обработку рыночных событий.
-        await self._public_queue.join()
-
-        if self._market_data_task is not None:
-            await self._public_queue.put(None)
-            await self._market_data_task
-            self._market_data_task = None
-
-        # Завершаем обработку стратегий.
-        await self._snapshot_queue.join()
-
-        if self._strategy_executor_task is not None:
-            await self._snapshot_queue.put(None)
-            await self._strategy_executor_task
-            self._strategy_executor_task = None
-
+        # Очищаем состояние.
         self._coins.clear()
         self._period_states.clear()
         self._accounts.clear()
@@ -2058,7 +2048,7 @@ class TradingEngine(object):
 
         self._loop = None
 
-        logger.info("Market data stream stopped")
+        logger.info("Trading engine stopped")
 
     async def restore(self) -> None:
         if self._running:

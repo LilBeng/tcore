@@ -18,7 +18,6 @@ class EngineConfig(object):
     # Bybit
     trading_mode: TradingMode = TradingMode.LIVE            # Режим торговли
     category: Category = Category.LINEAR                    # Категория рынка Bybit
-    interval: MarketInterval = MarketInterval.M5            # Интервал данных Bybit
     max_subscribe_size: int = 50                            # Максимальное количество символов в одном WebSocket
 
     # HTTP
@@ -36,7 +35,7 @@ class EngineConfig(object):
     instruments_monitor_interval: int = 3600                # Интервал обновления списка торговых инструментов (сек.)
 
     # Memory
-    memory_length: int = 2_500                              # Количество элементов в истории одного инструмента
+    memory_length: int = 250                                # Количество элементов в истории одного инструмента
 
     def __post_init__(self) -> None:
         os.makedirs(os.path.dirname(self.market_database_path), exist_ok=True)

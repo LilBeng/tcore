@@ -1,3 +1,4 @@
+import uuid
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from datetime import datetime, timezone, timedelta
@@ -18,21 +19,29 @@ class BaseStrategy(ABC):
     def __init__(
             self,
             interval: MarketInterval,
+            name: str,
             side: OrderSide,
             stop_loss_percent: float,
             take_profit_percent: float,
             objects: list[Object]
     ) -> None:
         self._interval = interval
+        self._name = name
         self._side = side
         self._stop_loss_percent = stop_loss_percent
         self._take_profit_percent = take_profit_percent
 
         self._objects = objects
 
-    @classmethod
-    def name(cls) -> str:
-        return cls.__name__
+        self._id = uuid.uuid4()
+
+    @property
+    def id(self) -> uuid.UUID:
+        return self._id
+
+    @property
+    def name(self) -> str:
+        return self._name
 
     @property
     def interval(self) -> MarketInterval:
@@ -126,16 +135,31 @@ class BaseStrategy(ABC):
         ...
 
 
-class Strategy(BaseStrategy):
+class LongStrategy(BaseStrategy):
     def __init__(
             self,
             interval: MarketInterval,
-            side: OrderSide,
             stop_loss_percent: float,
             take_profit_percent: float,
             objects: list[Object]
     ) -> None:
-        super().__init__(interval, side, stop_loss_percent, take_profit_percent, objects)
+        super().__init__(interval, "Long strategy", OrderSide.BUY, stop_loss_percent, take_profit_percent, objects)
+
+        self._tracking: set[str] = set()
+
+    def execute(self, snapshot: CoinSnapshot) -> bool:
+        return True
+
+
+class ShortStrategy(BaseStrategy):
+    def __init__(
+            self,
+            interval: MarketInterval,
+            stop_loss_percent: float,
+            take_profit_percent: float,
+            objects: list[Object]
+    ) -> None:
+        super().__init__(interval, "Short strategy", OrderSide.SELL, stop_loss_percent, take_profit_percent, objects)
 
         self._tracking: set[str] = set()
 

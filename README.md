@@ -45,8 +45,7 @@ bot_config = BotConfig(
 
 config = EngineConfig(
     market_database_path="test/database/market.db",
-    trading_database_path="test/database/trade.db",
-    trading_mode=TradingMode.LIVE
+    trading_database_path="test/database/trade.db"
 )
 ```
 
@@ -111,15 +110,24 @@ objects = [
 - `DataType.CVD` — Cumulative Volume Delta.
 
 Доступные таймфреймы определяются перечислением `MarketInterval`: от M1 до MN1.
+Примечание: в `Coin` последний элемент (поддерживаемого типа данных) является открытым и обновляемым до закрытия таймфрейма.
 
 Движок самостоятельно определяет необходимые данные на основании конфигурации стратегий.
 
 ### 4. Создание торговой стратегии
 
 ```python
-strategy = Strategy(
+strategy = LongStrategy(
     interval=MarketInterval.M1,
-    side=OrderSide.BUY,
+    stop_loss_percent=0.15,
+    take_profit_percent=0.20,
+    objects=objects
+)
+```
+или
+```python
+strategy = ShortStrategy(
+    interval=MarketInterval.M1,
     stop_loss_percent=0.15,
     take_profit_percent=0.20,
     objects=objects
@@ -131,12 +139,11 @@ strategy = Strategy(
 | Параметр | Описание |
 |---|---|
 | `interval` | Рабочий таймфрейм стратегии |
-| `side` | Направление торговли |
 | `stop_loss_percent` | Процент Stop Loss |
 | `take_profit_percent` | Процент Take Profit |
 | `objects` | Необходимые рыночные данные |
 
-Направление торговли:
+Для создания своей стратегии используйте класс `BaseStrategy`. Направление торговли:
 
 - `OrderSide.BUY` — Long.
 - `OrderSide.SELL` — Short.

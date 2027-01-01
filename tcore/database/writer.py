@@ -52,6 +52,14 @@ class MarketDataDBWriter:
 
         self._task: Optional[asyncio.Task] = None
 
+    @staticmethod
+    async def _cancel_task(task: Optional[asyncio.Task]) -> None:
+        if task is None or task.done():
+            return
+
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
     def add(self, symbol: str, interval: MarketInterval, data: Record) -> None:
         self._queue.put_nowait(DatabaseRecord(symbol, interval, data))
 
@@ -98,13 +106,7 @@ class MarketDataDBWriter:
         await self._queue.join()
         await self._flush()
 
-        self._task.cancel()
-
-        try:
-            await self._task
-        except asyncio.CancelledError:
-            pass
-
+        await self._cancel_task(self._task)
         self._task = None
 
     async def _worker(self) -> None:
